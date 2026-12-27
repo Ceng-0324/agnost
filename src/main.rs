@@ -1,3 +1,4 @@
+mod completions;
 mod doctor;
 mod preview;
 mod shell;
@@ -15,13 +16,14 @@ use agnost::{
     render::{render, render_transient},
     user_config::UserConfig,
 };
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueHint};
+use completions::CompletionShell;
 
 #[derive(Parser)]
 #[command(version, about = "agnost segmented prompt engine")]
 struct Cli {
     /// Use this config file instead of AGNOST_CONFIG or the XDG default.
-    #[arg(long, global = true, value_name = "PATH")]
+    #[arg(long, global = true, value_name = "PATH", value_hint = ValueHint::FilePath)]
     config: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
@@ -35,6 +37,11 @@ enum Command {
     Init {
         #[command(subcommand)]
         shell: Shell,
+    },
+    /// Generate shell completions without loading user configuration.
+    Completions {
+        #[arg(value_enum)]
+        shell: CompletionShell,
     },
     /// Compare themes and separator skins, or edit settings in a live studio.
     Preview {
@@ -69,14 +76,24 @@ enum Shell {
     /// Install hooks with eval "$(agnost init zsh)" in .zshrc.
     Zsh {
         #[command(flatten)]
-        prompt: Prompt,
-        /// Use metadata and snapshots only; never run Git or version probes.
-        #[arg(long)]
-        fast: bool,
+        options: InitOptions,
         /// Wait for one Full render instead of refreshing asynchronously in ZLE.
         #[arg(long, conflicts_with = "fast")]
         sync: bool,
     },
+    /// Install hooks with eval "$(agnost init bash)" in .bashrc.
+    Bash(InitOptions),
+    /// Install hooks with agnost init fish | source in config.fish.
+    Fish(InitOptions),
+}
+
+#[derive(Args)]
+struct InitOptions {
+    #[command(flatten)]
+    prompt: Prompt,
+    /// Use metadata and snapshots only; never run Git or version probes.
+    #[arg(long)]
+    fast: bool,
 }
 
 #[derive(Args)]
@@ -223,36 +240,36 @@ impl Render {
 }
 
 fn run(cli: Cli) -> io::Result<String> {
-    if matches!(
-        cli.command,
-        Command::Config {
-            action: ConfigAction::Default
-        }
-    ) {
-        return Ok(UserConfig::default().to_toml());
-    }
-    if let Command::Preview {
-        prompt,
-        cols,
-        interactive: true,
-    } = &cli.command
-    {
-        return preview::interactive(prompt, *cols, cli.config.as_deref());
-    }
-    let mut config = UserConfig::load(cli.config.as_deref())
-        .map_err(|e| io::Error::new(e.kind(), format!("Config: {e}")))?;
-    config.apply_env();
+    let load = || -> io::Result<UserConfig> {
+        let mut config = UserConfig::load(cli.config.as_deref())
+            .map_err(|e| io::Error::new(e.kind(), format!("Config: {e}")))?;
+        config.apply_env();
+        Ok(config)
+    };
     match cli.command {
-        Command::Render(args) => args.run(config),
-        Command::Init {
-            shell: Shell::Zsh { prompt, fast, sync },
-        } => shell::zsh::init(&prompt, cli.config.as_deref(), fast, sync || config.sync),
+        Command::Completions { shell } => Ok(completions::generate(shell)),
+        Command::Render(args) => args.run(load()?),
+        Command::Init { shell } => shell::init(shell, cli.config.as_deref(), load()?.sync),
+        Command::Preview {
+            prompt,
+            cols,
+            interactive: true,
+        } => preview::interactive(&prompt, cols, cli.config.as_deref()),
         Command::Preview { prompt, cols, .. } => {
+            let mut config = load()?;
             prompt.apply(&mut config);
             Ok(preview::gallery(&config, columns(cols, 92)))
         }
-        Command::Doctor => doctor::report(config),
-        Command::Config { .. } => Ok(format!("Config: {}\n{}", config.source(), config.to_toml())),
+        Command::Doctor => doctor::report(load()?),
+        Command::Config {
+            action: ConfigAction::Default,
+        } => Ok(UserConfig::default().to_toml()),
+        Command::Config {
+            action: ConfigAction::Check,
+        } => {
+            let config = load()?;
+            Ok(format!("Config: {}\n{}", config.source(), config.to_toml()))
+        }
     }
 }
 

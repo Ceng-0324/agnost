@@ -1,92 +1,15 @@
-use clap::ValueEnum;
-use std::{env, fmt::Write, io, path::Path};
+use super::Invocation;
 
-use crate::Prompt;
-
-fn quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-fn name(value: impl ValueEnum) -> String {
-    value.to_possible_value().unwrap().get_name().to_owned()
-}
-
-pub fn init(prompt: &Prompt, config: Option<&Path>, fast: bool, sync: bool) -> io::Result<String> {
-    let exe = env::current_exe()?;
-    let executable = quote(exe.to_str().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "agnost's path must be UTF-8 for Zsh integration",
-        )
-    })?);
-    // Only the scheduling policy is decided at init. Render settings stay live.
-    let async_enabled = u8::from(!sync && !fast);
-    let mut flags = String::new();
-    if let Some(path) = config {
-        // Keep relative CLI paths stable across cd, without resolving symlinks.
-        let path = std::path::absolute(path)?;
-        let path = path.to_str().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "config path must be UTF-8 for Zsh integration",
-            )
-        })?;
-        write!(flags, " --config {}", quote(path)).unwrap();
-    }
-    for (flag, value) in [
-        ("theme", prompt.theme.map(name)),
-        ("separator", prompt.separator.map(name)),
-        ("color-mode", prompt.color_mode.map(name)),
-        ("threshold-ms", prompt.threshold_ms.map(|n| n.to_string())),
-        (
-            "git-timeout-ms",
-            prompt.git_timeout_ms.map(|n| n.to_string()),
-        ),
-    ] {
-        if let Some(value) = value {
-            write!(flags, " --{flag} {value}").unwrap();
-        }
-    }
-    for (enabled, flag) in [
-        (fast, " --fast"),
-        (prompt.toolchains, " --toolchains"),
-        (prompt.no_toolchains, " --no-toolchains"),
-        (prompt.transient, " --transient"),
-        (prompt.single_line, " --single-line"),
-        (prompt.no_conda_base, " --no-conda-base"),
-        (prompt.no_time, " --no-time"),
-    ] {
-        if enabled {
-            flags.push_str(flag);
-        }
-    }
-    let script = format!(
+pub(super) fn init(Invocation { executable, flags }: Invocation, async_enabled: bool) -> String {
+    let async_enabled = u8::from(async_enabled);
+    format!(
         r#"export CONDA_CHANGEPS1=false
 export VIRTUAL_ENV_DISABLE_PROMPT=1
 setopt prompt_subst prompt_percent
 zmodload zsh/datetime 2>/dev/null || :
 autoload -Uz add-zsh-hook
 
-if [[ -z ${{AGNOST_GIT_BIN:-}} ]]; then
-  () {{
-    local git_bin
-    git_bin=$(whence -p git) || git_bin=''
-    if [[ $OSTYPE == darwin* && $git_bin == /usr/bin/git ]]; then
-      if [[ -x {clt} ]]; then
-        git_bin={clt}
-      elif [[ -x {xcode} ]]; then
-        git_bin={xcode}
-      else
-        git_bin=$(/usr/bin/xcrun --find git 2>/dev/null) || git_bin=''
-        [[ -x $git_bin ]] || git_bin=''
-      fi
-    fi
-    typeset -gx AGNOST_GIT_BIN="${{git_bin:-git}}"
-  }}
-else
-  export AGNOST_GIT_BIN
-fi
-
+{git}
 {async_hooks}
 typeset -gi _AGNOST_ASYNC_ENABLED=0
 typeset -g _AGNOST_CMD_START=''
@@ -155,8 +78,6 @@ if [[ -o interactive && -o zle ]] && zmodload zsh/zle; then
 fi
 "#,
         async_hooks = include_str!("async.zsh"),
-        clt = crate::CLT_GIT,
-        xcode = crate::XCODE_GIT
-    );
-    Ok(script)
+        git = super::git_setup("whence -p"),
+    )
 }

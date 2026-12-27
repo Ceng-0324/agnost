@@ -67,7 +67,7 @@ pub(crate) fn plain(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// Write SGR and literal text through separate paths so Zsh markers are never escaped.
+/// Keep trusted non-printing markers separate from sanitized literal text.
 pub(crate) struct Writer {
     output: String,
     mode: ResolvedColorMode,
@@ -86,7 +86,8 @@ impl Writer {
     fn sgr(&mut self, params: fmt::Arguments<'_>) {
         match self.shell {
             ShellTarget::Zsh => write!(self.output, "%{{\x1b[{params}m%}}"),
-            ShellTarget::Raw => write!(self.output, "\x1b[{params}m"),
+            ShellTarget::Bash => write!(self.output, "\x01\x1b[{params}m\x02"),
+            ShellTarget::Fish | ShellTarget::Raw => write!(self.output, "\x1b[{params}m"),
         }
         .unwrap();
     }

@@ -1,6 +1,6 @@
 # agnost
 
-A two-line Zsh prompt written in Rust, inspired by [agnoster](https://github.com/agnoster/agnoster-zsh-theme).
+A two-line Zsh, Bash and Fish prompt written in Rust, inspired by [agnoster](https://github.com/agnoster/agnoster-zsh-theme).
 The top line shows status, Python environments, user/host, directory and Git,
 with slow-command duration and the clock on the right. Input starts at `╰─❯ `.
 The layout counts CJK display columns and folds long paths and refs before
@@ -18,18 +18,66 @@ agnost preview -i
 agnost doctor
 ```
 
-Add this to `~/.zshrc`, after shell framework setup and before activating
-Python environments. Disable competing prompt themes first.
+Choose your shell below. Install after shell framework setup and before
+activating Python environments. Disable competing prompt themes first.
 
 ```zsh
+# ~/.zshrc
 export DEFAULT_USER="$USER"  # optional: hide local user@host except for root
 eval "$(agnost init zsh)"
 ```
 
-Start a new Zsh or source the line in the current session. To try it without
+```bash
+# ~/.bashrc (including macOS /bin/bash 3.2)
+eval "$(agnost init bash)"
+```
+
+```fish
+# ~/.config/fish/config.fish
+if status is-interactive
+    agnost init fish | source
+end
+```
+
+Start a new shell or run the matching command in the current session. To try it without
 installing, run `cargo build --release` and use `./target/release/agnost` instead
 of `agnost` from the checkout. The generated hooks remember the absolute path;
 regenerate them after moving the binary.
+
+## Bash and Fish
+
+Both wait for one Full render per prompt. Use `agnost init bash --fast` or
+`agnost init fish --fast` for snapshots only. ZLE async refresh, `--sync` and
+history folding are Zsh-specific. Bash and Fish ignore `--transient` and the
+`sync` and `transient` config settings.
+
+- Bash enables `promptvars` and prepends one hook to `PROMPT_COMMAND`, preserving
+  existing commands (including arrays on 5.1+). Bash 5 uses `EPOCHREALTIME`;
+  older Bash reports whole seconds. Before 4.4 the timer needs a `DEBUG` trap;
+  if another tool owns it, agnost leaves it alone and omits durations.
+- Fish replaces `fish_prompt` and clears `fish_right_prompt`. It uses native
+  `CMD_DURATION` once per command, not again on an empty Enter.
+
+## Tab completion
+
+Use the corresponding line in your shell configuration, independently of
+prompt setup. In Zsh run this **after** `compinit`.
+
+```zsh
+source <(agnost completions zsh)
+```
+
+```bash
+eval "$(agnost completions bash)"
+```
+
+```fish
+agnost completions fish | source
+```
+
+Try `agnost init `, `agnost preview --theme ` or `agnost render --config `
+followed by Tab. The generated scripts are standalone; if you save one to
+a file, regenerate it after upgrades. Generation doesn't read your config.
 
 ## Zsh refresh modes
 
@@ -69,7 +117,7 @@ test -e "$dir/config.toml" || agnost config default > "$dir/config.toml"
 agnost config check
 ```
 
-`render`, `init zsh`, `preview`, `doctor` and `config check` look for
+`render`, `init`, `preview`, `doctor` and `config check` look for
 `--config PATH`, then nonempty `$AGNOST_CONFIG`, then
 `${XDG_CONFIG_HOME:-$HOME/.config}/agnost/config.toml`. Only a missing
 implicit file is ignored, except when creating a file in the interactive
@@ -77,7 +125,7 @@ studio. `config check` prints the active source and
 settings; `config default` ignores the current configuration entirely.
 
 Explicit flags take precedence over `AGNOST_THEME` and `AGNOST_ASCII=1`,
-then the file, then built-ins. Zsh forwards only explicit overrides; a relative
+then the file, then built-ins. All hooks forward only explicit overrides; a relative
 `--config` path is anchored at init time. **Edit the file and press Enter** to
 reload render settings, including history folding and colors. If validation fails, the hook
 prints the diagnostic and uses `> ` until the file is fixed.
@@ -155,12 +203,12 @@ Save writes the effective settings to the config path shown at the bottom,
 creating missing directories and atomically replacing a regular file. Symlink
 targets are refused. Settings outside the studio are retained, but the TOML is
 regenerated, not edited in place: custom comments and formatting are not kept.
-Zsh reads the file on the next prompt; environment and init flags still take
+Each shell reads the file on the next prompt; environment and init flags still take
 precedence. Use `agnost config check` to inspect the result.
 
 ## Customize
 
-`agnost init zsh` and `agnost render` share these options:
+All three `agnost init` targets and `agnost render` share these options:
 
 | Option | Values and defaults |
 | --- | --- |
@@ -188,12 +236,13 @@ agnost doctor
 
 - `preview` shows three example states per palette and compares all skins.
   Width defaults to `$COLUMNS`, otherwise 92 (80 for `render`).
-- `render` writes **no final newline**. `--shell raw` emits terminal ANSI;
-  the default `--shell zsh` marks nonprinting spans and doubles literal `%`.
+- `render` writes **no final newline**. `--shell raw` and `--shell fish` emit
+  terminal ANSI. `--shell bash` adds Readline nonprinting markers; the default
+  `--shell zsh` marks nonprinting spans and doubles literal `%`.
   `render --transient` emits only the chevron without any collection.
-  **Evaluate only `init zsh`, never `render` output.** With `PROMPT_SUBST`,
-  the generated hook uses the fixed `PROMPT='${_AGNOST_PROMPT}'` reference,
-  so paths, environment names and Git refs are data, not shell code.
+  **Never evaluate `render` output or assign it directly to `PS1`.** The
+  generated hooks use fixed references (`PROMPT='${_AGNOST_PROMPT}'` and
+  `PS1='$_AGNOST_PS1'`) or write directly to Fish, keeping names out of shell code.
 - `doctor` reports the binary, configured Zsh init default, terminal settings, UTF-8 locale hint, glyph
   strip, integration variables, Git paths and cache location/security. It times
   **in-process** `collect + render` for Full then Fast in the current directory
@@ -202,7 +251,7 @@ agnost doctor
 ## Git behavior
 
 Set `AGNOST_GIT_BIN` to a trusted executable path **before** init to override
-Git. Otherwise init resolves `whence -p git` once, keeping custom/Homebrew Git.
+Git. Otherwise init resolves Git on `PATH` once, keeping custom/Homebrew Git.
 For `/usr/bin/git` on macOS it tries Command Line Tools, Xcode, then `xcrun
 --find git` to avoid the developer tools launcher. Standalone `render` uses
 `AGNOST_GIT_BIN` if nonempty, otherwise `git` on `PATH`.
@@ -277,14 +326,18 @@ for large repositories or slow filesystems.
 
 ## Verify and reproduce
 
-Tests need Git and Zsh (tested with 5.9, including `zsh/zpty`, `zsh/zselect`,
-`zsh/datetime`, `zsh/system` and ZLE). They use disposable repositories and a private
-`.zshrc`, not your shell configuration. No remote service is needed.
+Tests need Git, `/bin/bash` and Zsh (tested with 5.9, including `zsh/zpty`,
+`zsh/zselect`, `zsh/datetime`, `zsh/system` and ZLE). A distinct `bash` on
+`PATH` is also exercised. Install `fish` on `PATH` to run live Fish checks in
+addition to script assertions. Tests use disposable repositories and private
+shell configuration. No remote service is needed.
 
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+# Bash PTY, injection, Fish and live completions:
+cargo test --test cli shells::
 # Just the interactive studio's real PTY tests:
 cargo test --test cli preview::pty_
 cargo build --release

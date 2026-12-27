@@ -119,6 +119,8 @@ impl ColorMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum ShellTarget {
     Zsh,
+    Bash,
+    Fish,
     Raw,
 }
 

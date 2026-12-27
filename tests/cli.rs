@@ -2,6 +2,8 @@
 
 #[path = "cli/preview.rs"]
 mod preview;
+#[path = "cli/shells.rs"]
+mod shells;
 mod support;
 
 use std::{env, fs, os::unix::fs::symlink, path::Path, process::Command, time::Instant};

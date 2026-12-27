@@ -304,3 +304,29 @@ fn single_line_and_transient_leave_the_cursor_after_the_prompt() {
         render_transient(false, &opts)
     );
 }
+
+#[test]
+fn bash_marks_every_sgr_and_fish_matches_raw_in_both_layouts() {
+    let segments = [dir("~/$HOME/\\u/100%测试\x01\x02"), git("$(command)\x1b")];
+    for layout in [LayoutMode::TwoLine, LayoutMode::SingleLine] {
+        for mode in [ResolvedColorMode::Ansi256, ResolvedColorMode::TrueColor] {
+            let mut opts = options(&ROUND);
+            opts.layout = layout;
+            opts.color_mode = mode;
+            let draw =
+                |o: &RenderOptions<'_>| render(&segments, Some(&info("3s", "12:05")), false, 90, o);
+            let raw = draw(&opts);
+            assert!(raw.contains("~/$HOME/\\u/100%测试??") && raw.contains("$(command)?"));
+            opts.shell = ShellTarget::Fish;
+            assert_eq!(draw(&opts), raw);
+            opts.shell = ShellTarget::Bash;
+            let mut expected = String::new();
+            for part in raw.split('\x1b').skip(1) {
+                let (params, text) = part.split_once('m').unwrap();
+                expected.push_str(&format!("\x01\x1b{params}m\x02{text}"));
+            }
+            assert_eq!(draw(&opts), expected);
+            assert!(render_transient(true, &opts).ends_with("\x01\x1b[0m\x02 "));
+        }
+    }
+}

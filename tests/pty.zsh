@@ -1,28 +1,7 @@
 # Drive an interactive Zsh through its own PTY, not print -P. The child reads
 # our disposable .zshrc before ZLE has ever seen a command.
-zmodload zsh/zpty && zmodload zsh/zselect && zmodload zsh/datetime || exit 1
 export ZDOTDIR=$HOME
-zpty -b session zsh -di || exit 1
-integer fd=$REPLY
-trap 'zpty -d session' EXIT
-
-fail() {
-  print -ru2 -- "$1; terminal output: ${(qqq)screen}"
-  exit 1
-}
-
-# Wait for ZLE to enable bracketed paste after each new prompt. Bound both
-# silence and output so a recursive widget cannot hang cargo test.
-until_visible() {
-  local chunk
-  local -F deadline=$(( EPOCHREALTIME + 6 ))
-  while [[ $screen != *"$1"* ]]; do
-    (( EPOCHREALTIME < deadline && ${#screen} < 65536 )) || fail 'ZLE loop'
-    zselect -t 50 -r $fd || continue
-    zpty -r session chunk || fail 'Zsh stopped'
-    screen+=$chunk
-  done
-}
+source "${0:h}/pty-driver.zsh" zsh -di
 
 frame() {
   screen=''

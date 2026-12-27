@@ -15,9 +15,10 @@
 
 ```text
 src/
-├── main.rs          # CLI entry point (clap): render, init, preview, doctor
+├── main.rs          # CLI entry point (clap): render, init, preview, doctor, config, completions
+├── completions.rs   # Standalone completion scripts derived from the built Clap command
 ├── config.rs        # ThemeName, SeparatorStyle, ColorMode, RenderOptions
-├── style.rs         # Color (Rgb + ansi256 pair), shell-aware ANSI formatter (zsh %{...%} vs raw)
+├── style.rs         # Color (Rgb + ansi256 pair), shell-aware SGR markers and plain text
 ├── theme.rs         # Eight built-in palettes, overrides & separator glyphs
 ├── user_config.rs   # Config discovery, schema, serialization and atomic save
 ├── preview.rs       # Static gallery and shared scenario fixtures
@@ -37,7 +38,10 @@ src/
 │   ├── toolchain.rs # Project markers, version selector fingerprint and probes
 │   └── git.rs       # Direct .git/HEAD & state file reader + bounded-timeout porcelain=v2 parser
 └── shell/
-    ├── mod.rs
+    ├── mod.rs       # Quoted invocation, explicit overrides and Git lookup
+    ├── bash.rs      # Readline prompt and status capture
+    ├── hooks.bash   # Version-specific timer and PROMPT_COMMAND registration
+    ├── fish.rs      # Native fish_prompt and preexec gate
     ├── async.zsh    # Embedded FD lifecycle and ZLE callback
     └── zsh.rs       # `agnost init zsh` script generator
 ```
@@ -88,11 +92,15 @@ and `gruvbox-dark` are aliases, not extra entries. `is_light()` supplies the bad
   - Frame: `+-` / `'-`, Prompt: `>`
   - Symbols: Error `x`, Root `#`, Jobs `*`, Branch `@`, Tag `tag:`, Detached `#`, Ahead `^`, Behind `v`, Dirty `*`, Staged `+`, Divider `|`, Ellipsis `...`
 
-### 3. Responsive Layout & Zsh Escaping (`src/render.rs`)
+### 3. Responsive Layout & Shell Escaping (`src/render.rs`, `src/style.rs`)
 
 - **Zsh Mode (`--shell zsh`)**:
   - Every ANSI SGR sequence `\x1b[...m` MUST be wrapped in `%{...%}`.
   - Every literal `%` inside dynamic segment text (directory names, git branches, env names) MUST be escaped to `%%` so Zsh `PROMPT_SUBST` / prompt expansion never misinterprets user text.
+- **Bash** wraps each SGR in Readline SOH/STX (`\x01` / `\x02`), not the
+  literal characters `\[` and `\]`. **Fish and Raw** emit bare SGR.
+  All targets replace control characters in dynamic spans with `?` before
+  layout and output; untrusted text cannot inject nonprinting markers.
 - **Visible Width**:
   - Computed via `unicode_width::UnicodeWidthStr::width` on the unescaped plain text (accurate to 2 columns per CJK character).
 - **Responsive Folding**:
@@ -122,6 +130,8 @@ access, process creation, scheduling or reaping.
 
 - `agnost render`: renders the prompt string for the current working directory and shell state.
 - `agnost init zsh [--sync | --fast] [--theme <name>] [--separator <style>] [--transient] [--single-line]`: emits Zsh hook code.
+- `agnost init bash` and `agnost init fish`: one synchronous render, or one snapshot with `--fast`.
+- `agnost completions <zsh|bash|fish>`: print the standalone completion script.
 - `agnost preview [--separator <style>]`: prints the static eight-theme gallery and skin comparison. `-i` / `--interactive` opens the studio.
 - `agnost doctor`: checks terminal environment (`TERM`, `COLORTERM`, UTF-8 locale, font glyph test strip, `DEFAULT_USER`, `CONDA_CHANGEPS1`) and measures live `render` execution time in milliseconds.
 
@@ -284,3 +294,37 @@ opening state for reset and for toggling custom colors back on.
 `cargo test --test cli preview::pty_` drives the binary through `openpty`,
 including real `TIOCSWINSZ` changes, probe counts, termios restoration, config
 round trips, cancellation and a target replaced by a symlink mid-session.
+
+## Phase 3 · Stage 8 — Cross-shell hooks and completion
+
+Use `eval "$(agnost init bash)"` in `.bashrc` or `agnost init fish | source`
+in interactive `config.fish`. All three adapters quote the executable and
+anchored explicit config path for their own shell, export the Python prompt
+guards and resolve Git once, preferring native developer tools over the macOS
+launcher. Only explicit overrides are forwarded to `render`. Do not forward
+`--transient` outside ZLE: standalone render would emit just the chevron.
+
+1. **Bash.** Prepend `_agnost_prompt_cmd` once to the string or (5.1+) array.
+   Capture `$?` first and return it to existing hooks without evaluating
+   their source inside a function. Sample `jobs -p` and `COLUMNS`. Enable
+   `promptvars` and expand only `PS1='$_AGNOST_PS1'`: backslash decoding
+   precedes substitution, so dynamic names are not prompt source. On 4.4+
+   a zero-width `PS0` slice records the start in the parent, using
+   `EPOCHREALTIME` on 5+ and `SECONDS` otherwise. On older Bash arm a
+   guarded `DEBUG` trap after the prompt hooks, unless another trap owns it.
+   Consume the timestamp once; never spawn a clock process.
+2. **Fish.** The first statement in `fish_prompt` saves `$status`. A named
+   `fish_preexec` handler arms one use of native `$CMD_DURATION`; an empty
+   Enter cannot reuse it. Pass the count of `jobs -p` and `$COLUMNS`,
+   print the renderer's stdout directly and disable `fish_right_prompt`.
+3. **Completions.** Build `Cli::command()` including inherited options and
+   generated help. Walk visible command paths, taking long and short names,
+   option arity, positional and named possible values, and file hints from
+   Clap. Bash and Zsh share a context dispatch table; Fish uses conditional
+   `complete` registrations. No config access or runtime `agnost` call on Tab.
+   Source `agnost completions zsh` after `compinit`, evaluate the Bash script
+   with command substitution, or pipe `agnost completions fish` to `source`.
+
+`cargo test --test cli shells::` uses a shared bounded `zsh/zpty` driver for
+interactive Bash and actual ZLE Tab presses. It also invokes Bash completion
+directly and runs Fish prompts and `complete -C` when Fish is installed.
