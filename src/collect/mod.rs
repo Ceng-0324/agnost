@@ -71,6 +71,10 @@ impl CollectInput {
             home_dir: std::env::var_os("HOME")
                 .filter(|s| !s.is_empty())
                 .map(Into::into),
+            git_program: std::env::var_os("AGNOST_GIT_BIN")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "git".into())
+                .into(),
             is_root: uid == 0,
             hostname: context::hostname(),
             ..Self::from_vars(

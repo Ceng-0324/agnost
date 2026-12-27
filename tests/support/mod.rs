@@ -1,0 +1,84 @@
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
+pub struct Fixture {
+    pub root: PathBuf,
+    pub repo: PathBuf,
+}
+
+impl Fixture {
+    pub fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "agnost-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&root).unwrap();
+        let repo = root.join("repo");
+        let fixture = Self { root, repo };
+        git(
+            &fixture.root,
+            &["init", "--template=", "-b", "main", "repo"],
+        );
+        fs::write(fixture.repo.join("file"), "hello\n").unwrap();
+        git(&fixture.repo, &["add", "file"]);
+        git(&fixture.repo, &["commit", "-m", "initial"]);
+        fixture
+    }
+
+    pub fn script(&self, body: &str) -> PathBuf {
+        let path = self.root.join("mock-git");
+        fs::write(
+            &path,
+            format!("#!/bin/sh\n[ \"$1\" = --warmup ] && exit 0\n{body}\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        // macOS can spend hundreds of milliseconds on first execution of
+        // a new script, before the interpreter even gets to write its PID.
+        assert!(
+            Command::new(&path)
+                .arg("--warmup")
+                .status()
+                .unwrap()
+                .success()
+        );
+        path
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+pub fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_owned()
+}
