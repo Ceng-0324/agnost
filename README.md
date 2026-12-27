@@ -75,9 +75,8 @@ dir_bg = "#005f87"  # automatic nearest xterm-256 fallback
 
 - `segments` sets left-to-right order. First occurrence wins; `[]` hides all
   left blocks. Omitted segments are not collected, so removing `"git"` skips
-  its worker and commands entirely. The `"toolchain"` slot and `[toolchains]`
-  settings (`enabled`, `detect` for `rust`/`node`/`go`, `timeout_ms`) are
-  reserved; this stage does not run version probes.
+  its worker and commands entirely. Keep `"toolchain"` in the list to use
+  project versions (off by default).
 - Directory counts are positive integers. `~` or `/` counts as one component.
   Deep paths keep the last `truncate_to` components after `…/`; responsive
   folding keeps `compact_to` when it reduces the displayed component count.
@@ -103,6 +102,8 @@ dir_bg = "#005f87"  # automatic nearest xterm-256 fallback
 | `--no-conda-base` | Hide Conda `base`. By default the prompt includes Conda and Python venv names. |
 | `--no-time` | Hide the clock but keep slow-command durations. |
 | `--threshold-ms` | Show durations at or above this value (default `2000`). |
+| `--fast` | Read metadata and cached predictions only. No Git or tool subprocesses; no automatic refresh yet. |
+| `--toolchains` / `--no-toolchains` | Enable or disable project versions; also available in `preview` with fixed examples. |
 | `--git-timeout-ms` | Shared Git subprocess budget (default `150`); `0` skips subprocesses, not HEAD discovery. |
 
 Init exports `CONDA_CHANGEPS1=false` and `VIRTUAL_ENV_DISABLE_PROMPT=1` to
@@ -124,8 +125,9 @@ agnost doctor
   the generated hook uses the fixed `PROMPT='${_AGNOST_PROMPT}'` reference,
   so paths, environment names and Git refs are data, not shell code.
 - `doctor` reports the binary, terminal settings, UTF-8 locale hint, glyph
-  strip, integration variables and Git paths. Its min/P50/max are **in-process**
-  `collect + render` timings in the current directory (one warmup, ten runs).
+  strip, integration variables, Git paths and cache location/security. It times
+  **in-process** `collect + render` for Full then Fast in the current directory
+  (one warmup and ten runs each).
 
 ## Git behavior
 
@@ -141,24 +143,62 @@ same deadline. On status failure or timeout the ref and operation remain,
 but **absence of change marks does not certify a clean tree**. The timeout
 is not a hard bound on filesystem access, spawning, scheduling or reaping.
 
+## Fast predictions and project versions
+
+Default `render` (Full) updates the Git snapshot only after successful status.
+`render --fast` runs **zero subprocesses**. It reads the branch, commit and
+operation directly, reusing marks and tags only for a matching ref and commit.
+Edits without a commit can leave those predictions stale. `init zsh --fast` is
+snapshot-only, not an async refresh loop; use normal init for live status.
+
+For integrations, `render --fast --with-refresh-hint` writes `1` and a newline
+before the prompt when Git is visible or an installed project tool needs a
+version probe. Otherwise it writes `0` and a newline. Run Full with the same
+shell state on `1`. Full itself always reports `0`.
+
+```toml
+[toolchains]
+enabled = true
+detect = ["rust", "node", "go"]
+timeout_ms = 100  # shared across all missing versions; 0 disables probes
+```
+
+Markers are checked from the current directory up to and including the first
+worktree root, home or filesystem root. Rust uses `Cargo.toml`, `rust-toolchain`
+or `rust-toolchain.toml`; Node uses `package.json`, `.nvmrc` or `.node-version`;
+Go uses `go.mod` or `go.work`. Full runs `rustc --version`, `node -v` or
+`go version` on cache misses only. Use a trusted `PATH`. Missing executables
+are skipped. Output follows `detect` order, e.g. `rs 1.99 · node 22.11 · go 1.24`.
+Binary metadata, version pins (including asdf/mise) and manager environment
+overrides participate in the cache key.
+
+Cache discovery: nonempty `AGNOST_CACHE_DIR`, then `$XDG_CACHE_HOME/agnost`,
+then `${TMPDIR:-/tmp}/agnost-<euid>`. Choose a dedicated directory **outside**
+your worktree. New directories and entries use `0700` and `0600`. Symlinked,
+foreign-owned or group/world-writable directories disable caching silently.
+Snapshots contain data, not rendered text, so palette and separator edits
+apply immediately on hits.
+
 ## Release latency
 
 Measured on macOS 26.6 arm64, Rust 1.99.1, with a disposable one-file repo.
-Each sample launches a new `agnost render --shell zsh --cols 120 --duration-ms 3400`
-and captures its output through process exit. This includes process startup,
-clap parsing, collection, Git when applicable, and rendering, not Zsh startup
-or terminal repaint. Three warmups then 100 samples per row; times in ms.
+Each CLI sample launches `agnost render --shell zsh --cols 120 --duration-ms 3400`
+(with `--fast` for Fast) and captures output through process exit. This includes
+startup and argument parsing, not Zsh startup or repaint. Toolchains are off.
+Full runs first to populate snapshots. Three warmups, then 100 samples per
+row; times below are P50 / P95 in milliseconds.
 
-| Working directory / Git | Min | P50 | P95 | Max |
-| --- | ---: | ---: | ---: | ---: |
-| Outside Git | 1.452 | 1.707 | 2.711 | 4.364 |
-| Clean / init-selected Command Line Tools | 5.018 | 5.471 | 6.376 | 7.016 |
-| Dirty / init-selected Command Line Tools | 4.908 | 5.354 | 6.855 | 12.694 |
-| Dirty / PATH `/usr/bin/git` | 10.705 | 11.277 | 12.191 | 12.700 |
+| CLI working directory / Git | Fast | Full |
+| --- | ---: | ---: |
+| Outside Git | 1.526 / 1.669 | 1.555 / 2.163 |
+| Clean / init-selected Command Line Tools | 1.613 / 1.732 | 6.068 / 6.655 |
+| Dirty / init-selected Command Line Tools | 1.603 / 1.742 | 5.983 / 6.615 |
+| Dirty / PATH `/usr/bin/git` | 1.580 / 1.682 | 11.691 / 12.494 |
 
-The direct Git path more than halved dirty-repo median latency here, but
-Git-backed end-to-end medians still exceeded the 5 ms design target. Results
-vary with the machine, repository and Git installation.
+In-process (`CollectInput::from_process` + collect + render, PATH Git),
+the same dirty fixture measured **0.123 / 0.130 ms Fast** versus
+**9.803 / 10.768 ms Full**. These are local measurements, not upper bounds
+for large repositories or slow filesystems.
 
 ## Verify and reproduce
 

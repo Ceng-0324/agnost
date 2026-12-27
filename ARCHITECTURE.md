@@ -21,12 +21,15 @@ src/
 ├── theme.rs         # Built-in palettes (polish-dark, nord, catppuccin, solarized) & separator glyphs
 ├── segment.rs       # Declarative Segment IR (Segment, SegmentKind, Priority, short_spans)
 ├── render.rs        # Segment chain transitions, unicode-width CJK measurement, responsive two-line layout
+├── cache.rs         # Owner-checked, bounded semantic snapshots
 ├── collect/
 │   ├── mod.rs       # Parallel collector orchestrator (std::thread::scope)
 │   ├── status.rs    # Exit code, root UID, background job count
 │   ├── env.rs       # Conda (CONDA_DEFAULT_ENV incl. base) & Python VIRTUAL_ENV
 │   ├── context.rs   # user@host (SSH / root / DEFAULT_USER mismatch)
 │   ├── dir.rs       # ~-relative path, deep paths …/a/b/c, compact …/c
+│   ├── process.rs   # Timed process group, pipe drain and reaping
+│   ├── toolchain.rs # Project markers, version selector fingerprint and probes
 │   └── git.rs       # Direct .git/HEAD & state file reader + bounded-timeout porcelain=v2 parser
 └── shell/
     ├── mod.rs
@@ -161,18 +164,35 @@ access, process creation, scheduling or reaping.
 
 ### 6. Snapshot Cache & Opt-in Project Toolchains (`src/cache.rs`, `src/collect/toolchain.rs`)
 
-- **Secure User Cache Directory**:
-  - Located under `$XDG_CACHE_HOME/agnost` or `$TMPDIR/agnost-<uid>` (created with `0700` mode, verified owned by current `euid` and not a symlink, written atomically via temp-file + `rename`).
-- **Two Collection Modes (`CollectMode::Full` vs `CollectMode::Fast`)**:
-  - **`Fast` (`agnost render --fast`) — Zero Subprocesses (`< 0.2ms` in-process)**:
-    - Reads `.git/HEAD` and operational state files directly.
-    - Looks up cached Git status for `(canonical_git_dir)`: if present and cached `head` matches current `.git/HEAD`, immediately renders with cached `(dirty, staged, ahead, behind, tag)` to prevent green-to-gold color flicker on prompt draw!
-    - Looks up cached toolchain version for `(binary_path, mtime_sec, size)` without spawning `rustc`/`node`/`go`.
-  - **`Full` (`agnost render`)**:
-    - Executes bounded-timeout `git status --porcelain=v2 --branch` (and tag lookup if detached) and atomically updates the Git snapshot cache.
-    - When `toolchains.enabled` is active and project marker files exist (`Cargo.toml`/`rust-toolchain.toml`, `package.json`/`.nvmrc`/`.node-version`, `go.mod` in `cwd` or repo root), resolves active binary `(path, mtime, size)` from cache or queries version (`rs 1.99`, `node 22.11`, `go 1.24`, pure text, no emojis) within `toolchains.timeout_ms` and caches the result.
+- **Cache**: first nonempty `AGNOST_CACHE_DIR`, `XDG_CACHE_HOME/agnost`, or
+  `${TMPDIR:-/tmp}/agnost-<euid>`. Create with `0700`, reject symlinked,
+  wrong-owner or group/world-writable directories, then pin the directory FD.
+  Read only owned, non-writable-by-others regular files with `O_NOFOLLOW | O_NONBLOCK`,
+  at most 16 KiB including the `agnost-v1` header. Publish via `0600` exclusive
+  temporary file and `renameat`. Invalid entries and I/O errors are misses.
+  Persist only semantic fields; never cache colors, glyphs or shell escapes.
+- **Fast** (`render --fast`, target <0.2 ms in-process): no subprocesses.
+  Discover a worktree once, honor hide-status, and read operations live. Key Git
+  by canonical Git directory and untracked policy. Apply status marks and exact
+  tag only when both the ref and full 40/64-hex OID match. Resolve detached HEAD,
+  worktree/common loose refs, then bounded common `packed-refs`; unborn branches
+  have no OID. An unreadable or oversized ref bypasses prediction.
+- **Full** (default): run porcelain v2 status and optional detached exact-tag
+  lookup on one Git budget. Only successful status can publish a snapshot.
+  The caller can probe tools concurrently with the Git worker.
+- **Tools**: require both `toolchains.enabled` and the `toolchain` segment.
+  Search from cwd through the nearest worktree root, home or filesystem root.
+  Respect `detect` order. Key versions by executable path, target, nanosecond
+  mtime, size, bounded project pin contents and manager environment overrides.
+  Fast shows cached versions only. Full probes misses only, sharing one
+  `toolchains.timeout_ms` budget using the same process-group runner as Git.
+- **Refresh contract**: `CollectedPrompt.needs_refresh` is true only for Fast
+  with visible Git (even on a hit) or a detected, installed tool missing its
+  version. `render --with-refresh-hint` prefixes `1\n` or `0\n` to the normal
+  payload. With `--zsh-frame`, the payload still starts with the optional
+  transient prefix and its newline. Full never schedules another refresh.
 
-### 7. Zsh Two-Phase `zle -F` Async Refresh (`src/shell/zsh.rs`)
+### 7. Zsh Two-Phase `zle -F` Async Refresh (`src/shell/zsh.rs`, planned Stage 6)
 
 - By default, `agnost init zsh` uses **Two-Phase Async Rendering** (can be forced synchronous with `--sync`):
   1. **`_agnost_precmd` (Instant Frame, `< 2ms` end-to-end)**:

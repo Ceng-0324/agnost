@@ -47,6 +47,9 @@ pub fn init(prompt: &Prompt, config: Option<&Path>) -> io::Result<String> {
         }
     }
     for (enabled, flag) in [
+        (prompt.fast, " --fast"),
+        (prompt.terminal.toolchains, " --toolchains"),
+        (prompt.terminal.no_toolchains, " --no-toolchains"),
         (prompt.transient, " --transient"),
         (prompt.single_line, " --single-line"),
         (prompt.no_conda_base, " --no-conda-base"),

@@ -4,7 +4,7 @@ use agnost::{
     config::{LayoutMode, RenderOptions, SeparatorStyle, ShellTarget, ThemeName},
     render::{RightPromptInfo, render},
     segment::{Segment, SegmentKind, Span},
-    user_config::UserConfig,
+    user_config::{Toolchain, UserConfig},
 };
 use clap::ValueEnum;
 
@@ -52,6 +52,21 @@ fn examples(config: &UserConfig, opts: &RenderOptions<'_>, cols: usize) -> [Stri
     let mut daily = vec![dir("~/projects/agnost"), clean];
     if config.show_conda_base {
         daily.push(env("base"));
+    }
+    if config.toolchains.enabled
+        && let Some(tool) = config.toolchains.detect.first()
+    {
+        let version = match tool {
+            Toolchain::Rust => "1.99",
+            Toolchain::Node => "22.11",
+            Toolchain::Go => "1.24",
+        };
+        daily.push(Segment::new(
+            SegmentKind::Toolchain,
+            p.toolchain_bg,
+            p.toolchain_fg,
+            vec![Span::new(format!("{} {version}", tool.label()))],
+        ));
     }
     let daily = sample(daily, Some(&right), true);
     right.duration = (config.threshold_ms <= 3400).then(|| "3.4s".into());

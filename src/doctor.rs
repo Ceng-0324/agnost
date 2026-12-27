@@ -10,7 +10,11 @@ use std::{
 };
 
 use agnost::{
-    collect::CollectInput, config::ShellTarget, segment::SegmentKind, user_config::UserConfig,
+    cache,
+    collect::{CollectInput, CollectMode},
+    config::ShellTarget,
+    segment::SegmentKind,
+    user_config::UserConfig,
 };
 
 use crate::{CLT_GIT, XCODE_GIT, columns, live};
@@ -93,7 +97,22 @@ pub fn report(config: UserConfig) -> io::Result<String> {
     ] {
         writeln!(out, "{key}={}", setting(key)).unwrap();
     }
-    let input = CollectInput::from_process_with(config)?;
+    let mut input = CollectInput::from_process_with(config)?;
+    writeln!(
+        out,
+        "Cache: {} ({})",
+        input
+            .cache_dir
+            .display()
+            .to_string()
+            .replace(char::is_control, "?"),
+        if cache::is_secure(&input.cache_dir) {
+            "secure"
+        } else {
+            "unsafe or unavailable; disabled"
+        }
+    )
+    .unwrap();
     let path_git = resolve(Path::new("git"));
     let git_enabled = input.segments.contains(&SegmentKind::Git);
     let selected = git_enabled.then(|| resolve(&input.git_program)).flatten();
@@ -113,22 +132,26 @@ pub fn report(config: UserConfig) -> io::Result<String> {
     } else {
         out.push_str("Git in use: (disabled)\n");
     }
-    let run = || black_box(live(&input, &opts, cols));
-    run();
-    let mut times = [0.0; 10];
-    for ms in &mut times {
-        let start = Instant::now();
+    // Populate valid snapshots before timing the Fast hit path.
+    for mode in [CollectMode::Full, CollectMode::Fast] {
+        input.mode = mode;
+        let run = || black_box(live(&input, &opts, cols));
         run();
-        *ms = start.elapsed().as_secs_f64() * 1000.0;
+        let mut times = [0.0; 10];
+        for ms in &mut times {
+            let start = Instant::now();
+            run();
+            *ms = start.elapsed().as_secs_f64() * 1000.0;
+        }
+        times.sort_by(f64::total_cmp);
+        writeln!(
+            out,
+            "{mode:?} collect + render (1 warmup, n=10): min {:.3} / P50 {:.3} / max {:.3} ms",
+            times[0],
+            (times[4] + times[5]) / 2.0,
+            times[9]
+        )
+        .unwrap();
     }
-    times.sort_by(f64::total_cmp);
-    writeln!(
-        out,
-        "collect + render (1 warmup, n=10): min {:.3} / P50 {:.3} / max {:.3} ms",
-        times[0],
-        (times[4] + times[5]) / 2.0,
-        times[9]
-    )
-    .unwrap();
     Ok(out)
 }

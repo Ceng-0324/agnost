@@ -43,6 +43,16 @@ pub enum Toolchain {
     Go,
 }
 
+impl Toolchain {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rust => "rs",
+            Self::Node => "node",
+            Self::Go => "go",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolchainConfig {
     pub enabled: bool,
@@ -223,7 +233,7 @@ truncate_to = {}  # keep this many trailing components on deep paths
 compact_to = {}  # keep this many on narrow terminals
 
 [toolchains]
-# Reserved for project version detection; no commands run yet.
+# Opt in to cached project versions. All probes share timeout_ms.
 enabled = {}
 detect = [{}]
 timeout_ms = {}

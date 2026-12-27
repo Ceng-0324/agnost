@@ -9,8 +9,12 @@ const BIN: &str = env!("CARGO_BIN_EXE_agnost");
 
 fn isolated(program: &str, cwd: &Path) -> Command {
     let mut c = Command::new(program);
+    c.env_clear();
+    // Keep snapshots outside the worktree even for tests launched in subdirs.
+    if let Some(root) = cwd.ancestors().find(|d| d.join("repo/.git").is_dir()) {
+        c.env("AGNOST_CACHE_DIR", root.join("cache"));
+    }
     c.current_dir(cwd)
-        .env_clear()
         .env("PATH", env::var_os("PATH").unwrap())
         .env("HOME", cwd)
         .env("USER", "tester")
@@ -201,6 +205,10 @@ fn doctor_reports_capabilities_and_times_eleven_live_renders() {
         "AGNOST_GIT_BIN=",
         "PATH git:",
         "Git in use:",
+        "Cache:",
+        "(secure)",
+        "Fast collect + render",
+        "Full collect + render",
         "n=10",
         "min ",
         "P50 ",
@@ -375,28 +383,34 @@ fn end_to_end_latency() {
             "--duration-ms",
             "3400",
         ]);
-        let mut times = Vec::new();
-        for i in 0..103 {
-            let start = Instant::now();
-            let result = c.output().unwrap();
-            let ms = start.elapsed().as_secs_f64() * 1000.0;
-            assert!(result.status.success() && result.stderr.is_empty());
-            let prompt = String::from_utf8(result.stdout).unwrap();
-            assert!(prompt.contains("3.4s"));
-            assert_eq!(prompt.contains(" main"), dir == f.repo);
-            assert_eq!(prompt.contains("main ±"), dirty, "{prompt}");
-            if i >= 3 {
-                times.push(ms);
+        c.env("AGNOST_CACHE_DIR", f.root.join("cache"));
+        for mode in ["Full", "Fast"] {
+            if mode == "Fast" {
+                c.arg("--fast");
             }
+            let mut times = Vec::new();
+            for i in 0..103 {
+                let start = Instant::now();
+                let result = c.output().unwrap();
+                let ms = start.elapsed().as_secs_f64() * 1000.0;
+                assert!(result.status.success() && result.stderr.is_empty());
+                let prompt = String::from_utf8(result.stdout).unwrap();
+                assert!(prompt.contains("3.4s"));
+                assert_eq!(prompt.contains(" main"), dir == f.repo);
+                assert_eq!(prompt.contains("main ±"), dirty, "{prompt}");
+                if i >= 3 {
+                    times.push(ms);
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{mode} {label}: n=100 min={:.3} p50={:.3} p95={:.3} max={:.3} ms",
+                times[0],
+                (times[49] + times[50]) / 2.0,
+                times[94],
+                times[99]
+            );
         }
-        times.sort_by(f64::total_cmp);
-        println!(
-            "{label}: n=100 min={:.3} p50={:.3} p95={:.3} max={:.3} ms",
-            times[0],
-            (times[49] + times[50]) / 2.0,
-            times[94],
-            times[99]
-        );
     };
     measure("non-git", &f.root, &selected, false);
     measure("clean", &f.repo, &selected, false);
@@ -478,6 +492,26 @@ fn config_discovery_template_round_trip_and_errors() {
     );
 }
 
+// Never let a regression to blocking open hang the suite. Only for small outputs.
+fn bounded_output(cmd: &mut Command) -> std::process::Output {
+    use std::process::Stdio;
+    let mut child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if start.elapsed().as_secs() >= 5 {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("blocked on {cmd:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    child.wait_with_output().unwrap()
+}
+
 #[test]
 fn config_file_must_be_regular_utf8_and_at_most_256_kib() {
     let f = Fixture::new();
@@ -501,18 +535,7 @@ fn config_file_must_be_regular_utf8_and_at_most_256_kib() {
     for path in [&fifo, &f.root] {
         let mut check = isolated(BIN, &f.root);
         check.args(["config", "check", "--config"]).arg(path);
-        // Never let a regression to blocking open hang the suite.
-        let mut child = check.stderr(std::process::Stdio::piped()).spawn().unwrap();
-        let start = Instant::now();
-        while child.try_wait().unwrap().is_none() {
-            if start.elapsed().as_secs() >= 5 {
-                child.kill().unwrap();
-                child.wait().unwrap();
-                panic!("blocked on {}", path.display());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let out = child.wait_with_output().unwrap();
+        let out = bounded_output(&mut check);
         assert!(
             !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("regular file"),
             "{out:?}"
@@ -637,4 +660,256 @@ fn zsh_reloads_file_and_history_style_and_quotes_explicit_paths_across_cd() {
         );
     }
     assert!(frames[2].contains("48;5;111m") && frames[3].contains("48;5;67m"));
+}
+
+fn tool_project(f: &Fixture, script: &str) {
+    let shim = f.script(script);
+    for (tool, marker) in [
+        ("rustc", "Cargo.toml"),
+        ("node", "package.json"),
+        ("go", "go.mod"),
+    ] {
+        symlink(&shim, f.root.join(tool)).unwrap();
+        fs::write(f.repo.join(marker), "").unwrap();
+    }
+}
+
+fn tool_render(f: &Fixture) -> Command {
+    let mut cmd = isolated(BIN, &f.repo);
+    cmd.env("PATH", &f.root)
+        .env("AGNOST_GIT_BIN", f.root.join("mock-git"))
+        .env("CALLS", f.root.join("calls"))
+        .env("AGNOST_CONFIG", f.root.join("settings"))
+        .args([
+            "render",
+            "--with-refresh-hint",
+            "--cols",
+            "150",
+            "--no-time",
+            "--color-mode",
+            "truecolor",
+        ]);
+    cmd
+}
+
+const SHIM: &str = r#"
+    echo "${0##*/} $1" >> "$CALLS"
+    case "${0##*/} $1" in
+      'mock-git --no-optional-locks') echo '? changed';;
+      'rustc --version') echo 'rustc 1.99.1 (test)';;
+      'node -v') echo 'v22.11.0';;
+      'go version') echo 'go version go1.24.2 darwin/arm64';;
+      *) exit 1;;
+    esac
+"#;
+
+#[test]
+fn fast_zero_subprocesses_on_miss_and_hit_and_live_palette_reload() {
+    let f = Fixture::new();
+    let settings = f.root.join("settings");
+    let calls = f.root.join("calls");
+    let config = "git_timeout_ms=3000\n[toolchains]\ntimeout_ms=3000\n[palette]\ngit_dirty_bg='#123456'\ntoolchain_bg='#030405'";
+    fs::write(&settings, config).unwrap();
+    tool_project(&f, SHIM);
+    let mut full = tool_render(&f);
+    full.arg("--toolchains");
+    let mut fast = tool_render(&f);
+    fast.args(["--toolchains", "--fast"]);
+    let cold = output(&mut fast);
+    assert!(
+        cold.starts_with("1\n")
+            && cold.contains("main")
+            && !cold.contains('±')
+            && !cold.contains("rs 1.")
+    );
+    assert!(!calls.exists());
+    let live = output(&mut full);
+    assert!(
+        live.starts_with("0\n")
+            && live.contains("main ±")
+            && live.contains("rs 1.99 · node 22.11 · go 1.24"),
+        "{live}"
+    );
+    assert!(live.contains("48;2;18;52;86m") && live.contains("48;2;3;4;5m"));
+    assert_eq!(fs::read_to_string(&calls).unwrap().lines().count(), 4);
+    fs::remove_file(&calls).unwrap();
+    assert_eq!(output(&mut fast), live.replacen("0\n", "1\n", 1));
+    fs::write(&settings, config.replace("123456", "010203")).unwrap();
+    let new = output(fast.args(["--separator", "ascii"]));
+    assert!(
+        new.contains("48;2;1;2;3m")
+            && new.contains("main *")
+            && new.contains("rs 1.99 / node 22.11 / go 1.24")
+    );
+    assert!(!calls.exists());
+    let frame = output(fast.args(["--zsh-frame", "--transient"]));
+    assert!(frame.starts_with("1\n%{") && frame.lines().count() == 4);
+    assert!(!calls.exists());
+}
+
+#[test]
+fn project_versions_follow_selectors_binary_and_configured_order() {
+    let f = Fixture::new();
+    let settings = f.root.join("settings");
+    let calls = f.root.join("calls");
+    tool_project(&f, SHIM);
+    let mut cmd = tool_render(&f);
+    let nested = f.repo.join("src/sub");
+    fs::create_dir_all(&nested).unwrap();
+    cmd.current_dir(&nested);
+    let config = "segments=['toolchain']\n[toolchains]\nenabled=true\ndetect=['go','node','rust']\ntimeout_ms=3000";
+    fs::write(&settings, config).unwrap();
+    let mut fast = tool_render(&f);
+    fast.current_dir(&nested).arg("--fast");
+    assert!(output(&mut fast).starts_with("1\n"));
+    let live = output(&mut cmd);
+    assert!(live.starts_with("0\n") && live.contains("go 1.24 · node 22.11 · rs 1.99"));
+    assert_eq!(
+        fs::read_to_string(&calls).unwrap(),
+        "go version\nnode -v\nrustc --version\n"
+    );
+    fs::remove_file(&calls).unwrap();
+    assert_eq!(output(&mut fast), live);
+    assert_eq!(output(&mut cmd), live);
+    assert!(!calls.exists());
+    for pin in ["22", "23"] {
+        fs::write(f.repo.join(".nvmrc"), pin).unwrap();
+        let miss = output(&mut fast);
+        assert!(miss.starts_with("1\n") && !miss.contains("node 22.11"));
+        assert_eq!(output(&mut cmd), live);
+        assert_eq!(output(&mut fast), live);
+    }
+    assert!(output(fast.env("RUSTUP_TOOLCHAIN", "beta")).starts_with("1\n"));
+    fast.env_remove("RUSTUP_TOOLCHAIN");
+    fs::remove_file(f.root.join("node")).unwrap();
+    let partial = output(&mut fast);
+    assert!(partial.starts_with("0\n") && partial.contains("go 1.24 · rs 1.99"));
+    fs::copy(f.root.join("mock-git"), f.root.join("node")).unwrap();
+    let partial = output(&mut fast);
+    assert!(partial.starts_with("1\n") && partial.contains("go 1.24 · rs 1.99"));
+    assert!(output(fast.arg("--no-toolchains")).starts_with("0\n"));
+    fs::write(&settings, config.replace("'toolchain'", "'dir'")).unwrap();
+    assert!(!output(cmd.arg("--toolchains")).contains("go 1.24"));
+}
+
+#[test]
+fn tool_detection_stops_at_worktree_or_home_even_without_git_and_dir_segments() {
+    let f = Fixture::new();
+    tool_project(&f, SHIM);
+    let mut cmd = tool_render(&f);
+    fs::write(
+        f.root.join("settings"),
+        "segments=['toolchain']\n[toolchains]\nenabled=true",
+    )
+    .unwrap();
+    for marker in ["Cargo.toml", "package.json", "go.mod"] {
+        fs::rename(f.repo.join(marker), f.root.join(marker)).unwrap();
+    }
+    let home = f.root.join("home");
+    let cwd = home.join("project");
+    fs::create_dir_all(&cwd).unwrap();
+    cmd.arg("--fast").env("HOME", &f.root);
+    assert!(output(&mut cmd).starts_with("0\n"));
+    cmd.current_dir(&cwd).env("HOME", &home);
+    assert!(output(&mut cmd).starts_with("0\n"));
+    fs::write(home.join("go.work"), "").unwrap();
+    assert!(output(&mut cmd).starts_with("1\n"));
+    assert!(!f.root.join("calls").exists());
+}
+
+#[test]
+fn version_probes_share_a_deadline_and_timeout_never_caches_partial_stdout() {
+    let f = Fixture::new();
+    tool_project(
+        &f,
+        r#"
+        echo "${0##*/}" >> "$CALLS"
+        echo 'rustc 1.99.1'
+        exec /bin/sleep 5
+    "#,
+    );
+    fs::write(
+        f.root.join("settings"),
+        "segments=['toolchain']\n[toolchains]\nenabled=true\ntimeout_ms=200",
+    )
+    .unwrap();
+    let mut cmd = tool_render(&f);
+    let start = Instant::now();
+    let out = output(&mut cmd);
+    assert!(start.elapsed().as_secs_f64() < 1.5);
+    assert!(out.starts_with("0\n") && !out.contains("rs 1.99"));
+    assert_eq!(fs::read_to_string(f.root.join("calls")).unwrap(), "rustc\n");
+    assert!(output(cmd.arg("--fast")).starts_with("1\n"));
+}
+
+#[test]
+fn refresh_hint_omits_inactive_collectors_and_init_forwards_explicit_flags() {
+    let f = Fixture::new();
+    for extra in [&[][..], &["--transient"]] {
+        let mut c = isolated(BIN, &f.root);
+        c.args(["render", "--fast", "--no-time"]).args(extra);
+        let plain = output(&mut c);
+        assert_eq!(output(c.arg("--with-refresh-hint")), format!("0\n{plain}"));
+    }
+    for flag in ["--toolchains", "--no-toolchains"] {
+        let init = output(isolated(BIN, &f.root).args(["init", "zsh", "--fast", flag]));
+        assert!(init.contains(&format!("--zsh-frame --fast {flag}")));
+    }
+    let gallery = output(isolated(BIN, &f.root).args(["preview", "--toolchains"]));
+    assert!(gallery.contains("rs 1.99"));
+}
+
+#[test]
+fn cache_discovery_respects_empty_overrides_and_reports_unsafe_roots() {
+    let f = Fixture::new();
+    let mut cmd = isolated(BIN, &f.root);
+    cmd.arg("doctor")
+        .env("TMPDIR", &f.root)
+        .env("AGNOST_CACHE_DIR", "")
+        .env("XDG_CACHE_HOME", "");
+    // SAFETY: geteuid has no preconditions.
+    let uid = unsafe { libc::geteuid() };
+    let tmp = f.root.join(format!("agnost-{uid}"));
+    assert!(output(&mut cmd).contains(&format!("Cache: {} (secure)", tmp.display())));
+    let xdg = f.root.join("xdg");
+    assert!(
+        output(cmd.env("XDG_CACHE_HOME", &xdg))
+            .contains(&format!("Cache: {}/agnost (secure)", xdg.display()))
+    );
+    let link = f.root.join("link");
+    symlink(tmp, &link).unwrap();
+    let report = output(cmd.env("AGNOST_CACHE_DIR", &link));
+    assert!(report.contains(&format!(
+        "Cache: {} (unsafe or unavailable; disabled)",
+        link.display()
+    )));
+}
+
+#[test]
+fn cache_entry_and_selector_fifos_cannot_block_fast_render() {
+    let f = Fixture::new();
+    tool_project(&f, SHIM);
+    fs::write(f.root.join("settings"), "git_timeout_ms=3000").unwrap();
+    let mut cmd = tool_render(&f);
+    assert!(output(&mut cmd).contains("main ±"));
+    let cache = f.root.join("cache");
+    let path = fs::read_dir(&cache)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    fs::remove_file(&path).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .arg(f.repo.join(".tool-versions"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = bounded_output(cmd.args(["--fast", "--toolchains"]));
+    assert!(out.status.success() && out.stderr.is_empty());
+    let prompt = String::from_utf8(out.stdout).unwrap();
+    assert!(prompt.starts_with("1\n") && prompt.contains("main") && !prompt.contains('±'));
 }

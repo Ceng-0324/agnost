@@ -10,7 +10,7 @@ use std::{
 };
 
 use agnost::{
-    collect::{CollectInput, collect},
+    collect::{CollectInput, CollectMode, collect},
     config::{ColorMode, LayoutMode, RenderOptions, SeparatorStyle, ShellTarget, ThemeName},
     render::{render, render_transient},
     user_config::UserConfig,
@@ -69,6 +69,12 @@ enum Shell {
 
 #[derive(Args)]
 struct Terminal {
+    /// Show installed project toolchain versions.
+    #[arg(long, conflicts_with = "no_toolchains")]
+    toolchains: bool,
+    /// Disable project toolchain detection.
+    #[arg(long)]
+    no_toolchains: bool,
     #[arg(long, value_enum)]
     separator: Option<SeparatorStyle>,
     #[arg(long, value_enum)]
@@ -77,6 +83,9 @@ struct Terminal {
 
 impl Terminal {
     fn apply(&self, config: &mut UserConfig) {
+        if self.toolchains || self.no_toolchains {
+            config.toolchains.enabled = self.toolchains;
+        }
         config.separator = self.separator.unwrap_or(config.separator);
         config.color_mode = self.color_mode.unwrap_or(config.color_mode);
     }
@@ -88,6 +97,9 @@ struct Prompt {
     terminal: Terminal,
     #[arg(long, value_enum)]
     theme: Option<ThemeName>,
+    /// Use metadata and snapshots only; never run Git or version probes.
+    #[arg(long)]
+    fast: bool,
     /// Put input on the segment line and omit the right column.
     #[arg(long)]
     single_line: bool,
@@ -129,6 +141,9 @@ struct Render {
     prompt: Prompt,
     #[arg(long, value_enum, default_value_t = ShellTarget::Zsh)]
     shell: ShellTarget,
+    /// Prefix one line: 1 if a Full pass is needed, otherwise 0.
+    #[arg(long)]
+    with_refresh_hint: bool,
     /// Internal hook format: optional history prefix, newline, full prompt.
     #[arg(long, hide = true)]
     zsh_frame: bool,
@@ -150,15 +165,16 @@ fn columns(cols: Option<usize>, fallback: usize) -> usize {
         .min(u16::MAX as usize)
 }
 
-fn live(input: &CollectInput, opts: &RenderOptions<'_>, cols: usize) -> String {
+fn live(input: &CollectInput, opts: &RenderOptions<'_>, cols: usize) -> (String, bool) {
     let state = collect(input, opts);
-    render(
+    let prompt = render(
         &state.segments,
         Some(&state.right),
         state.last_exit_ok,
         cols,
         opts,
-    )
+    );
+    (prompt, state.needs_refresh)
 }
 
 impl Render {
@@ -166,28 +182,41 @@ impl Render {
         self.prompt.apply(&mut config);
         let palette = config.palette.apply(config.theme);
         let opts = config.options(&palette, self.shell);
+        let mut frame = String::new();
         // The file setting controls ZLE history, not standalone prompt rendering.
         if self.prompt.transient && !self.zsh_frame {
-            return Ok(render_transient(self.exit_code == 0, &opts));
+            if self.with_refresh_hint {
+                frame.push_str("0\n");
+            }
+            frame.push_str(&render_transient(self.exit_code == 0, &opts));
+            return Ok(frame);
         }
         let transient = config.transient;
         let input = CollectInput {
+            mode: if self.prompt.fast {
+                CollectMode::Fast
+            } else {
+                CollectMode::Full
+            },
             exit_code: self.exit_code,
             jobs: self.jobs,
             duration_ms: self.duration_ms,
             ..CollectInput::from_process_with(config)?
         };
-        let prompt = live(&input, &opts, columns(self.cols, 80));
-        if !self.zsh_frame {
+        let (prompt, pending) = live(&input, &opts, columns(self.cols, 80));
+        if !self.with_refresh_hint && !self.zsh_frame {
             return Ok(prompt);
         }
-        // This prefix only contains trusted glyphs and SGR, never a newline.
-        let mut frame = if transient {
-            render_transient(self.exit_code == 0, &opts)
-        } else {
-            String::new()
-        };
-        frame.push('\n');
+        if self.with_refresh_hint {
+            frame.push_str(if pending { "1\n" } else { "0\n" });
+        }
+        if self.zsh_frame {
+            // This prefix only contains trusted glyphs and SGR, never a newline.
+            if transient {
+                frame.push_str(&render_transient(self.exit_code == 0, &opts));
+            }
+            frame.push('\n');
+        }
         frame.push_str(&prompt);
         Ok(frame)
     }

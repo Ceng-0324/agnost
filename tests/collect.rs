@@ -8,7 +8,7 @@ use std::{
 };
 
 use agnost::{
-    collect::{CollectInput, collect},
+    collect::{CollectInput, CollectMode, collect},
     config::{LayoutMode, RenderOptions, ResolvedColorMode, ShellTarget},
     render::render,
     segment::{Segment, SegmentKind},
@@ -30,6 +30,7 @@ impl Fixture {
     fn input(&self) -> CollectInput {
         CollectInput {
             cwd: self.repo.clone(),
+            cache_dir: self.root.join("cache"),
             home_dir: Some(self.root.clone()),
             git_timeout: Duration::from_secs(3),
             clock: Some("12:34".into()),
@@ -297,41 +298,48 @@ fn latency() {
     let slow = f.script("exec sleep 5");
     let measure =
         |label: &str, cwd: &Path, program: &Path, expected: Option<&str>, samples: usize| {
-            let mut times = Vec::with_capacity(samples);
-            for i in 0..samples + 3 {
-                let start = Instant::now();
-                let input = CollectInput {
-                    cwd: cwd.to_owned(),
-                    git_program: program.to_owned(),
-                    duration_ms: Some(3400),
-                    ..CollectInput::from_process().unwrap()
-                };
-                let state = collect(&input, &OPTS);
-                black_box(render(
-                    &state.segments,
-                    Some(&state.right),
-                    state.last_exit_ok,
-                    120,
-                    &OPTS,
-                ));
-                let ms = start.elapsed().as_secs_f64() * 1000.0;
-                let git = state.segments.iter().find(|s| s.kind == SegmentKind::Git);
-                assert_eq!(git.map(|s| s.spans[0].text.as_str()), expected);
-                if program == slow {
-                    assert!(ms >= input.git_timeout.as_secs_f64() * 1000.0);
+            for mode in [CollectMode::Full, CollectMode::Fast] {
+                if program == slow && mode == CollectMode::Fast {
+                    continue;
                 }
-                if i >= 3 {
-                    times.push(ms);
+                let mut times = Vec::with_capacity(samples);
+                for i in 0..samples + 3 {
+                    let start = Instant::now();
+                    let input = CollectInput {
+                        mode,
+                        cache_dir: f.root.join("cache"),
+                        cwd: cwd.to_owned(),
+                        git_program: program.to_owned(),
+                        duration_ms: Some(3400),
+                        ..CollectInput::from_process().unwrap()
+                    };
+                    let state = collect(&input, &OPTS);
+                    black_box(render(
+                        &state.segments,
+                        Some(&state.right),
+                        state.last_exit_ok,
+                        120,
+                        &OPTS,
+                    ));
+                    let ms = start.elapsed().as_secs_f64() * 1000.0;
+                    let git = state.segments.iter().find(|s| s.kind == SegmentKind::Git);
+                    assert_eq!(git.map(|s| s.spans[0].text.as_str()), expected);
+                    if program == slow {
+                        assert!(ms >= input.git_timeout.as_secs_f64() * 1000.0);
+                    }
+                    if i >= 3 {
+                        times.push(ms);
+                    }
                 }
+                times.sort_by(f64::total_cmp);
+                println!(
+                    "{mode:?} {label}: n={samples} mean={:.3} p50={:.3} p95={:.3} max={:.3} ms",
+                    times.iter().sum::<f64>() / samples as f64,
+                    times[(samples - 1) / 2],
+                    times[(95 * samples).div_ceil(100) - 1],
+                    times[samples - 1]
+                );
             }
-            times.sort_by(f64::total_cmp);
-            println!(
-                "{label}: n={samples} mean={:.3} p50={:.3} p95={:.3} max={:.3} ms",
-                times.iter().sum::<f64>() / samples as f64,
-                times[(samples - 1) / 2],
-                times[(95 * samples).div_ceil(100) - 1],
-                times[samples - 1]
-            );
         };
     let real = Path::new("git");
     measure("non-git", &f.root, real, None, 200);
@@ -339,4 +347,151 @@ fn latency() {
     fs::write(f.repo.join("file"), "changed").unwrap();
     measure("dirty", &f.repo, real, Some("@ main *"), 100);
     measure("timeout", &f.repo, &slow, Some("@ main"), 20);
+}
+
+#[test]
+fn fast_invalidates_loose_and_packed_commits_and_same_oid_switches() {
+    let f = Fixture::new();
+    let full = f.input();
+    let fast = CollectInput {
+        mode: CollectMode::Fast,
+        git_program: f.script(": > ../spawned"),
+        ..full.clone()
+    };
+    assert!(!collect(&full, &OPTS).needs_refresh);
+    assert!(collect(&fast, &OPTS).needs_refresh);
+    for packed in [false, true] {
+        fs::write(f.repo.join("file"), format!("changed {packed}")).unwrap();
+        check(&full, "@ main *", true);
+        if packed {
+            git(&f.repo, &["pack-refs", "--all", "--prune"]);
+        }
+        check(&fast, "@ main *", true);
+        git(&f.repo, &["commit", "-am", "advance"]);
+        if packed {
+            git(&f.repo, &["pack-refs", "--all", "--prune"]);
+        }
+        check(&fast, "@ main", false);
+    }
+    fs::write(f.repo.join("file"), "again").unwrap();
+    check(&full, "@ main *", true);
+    git(&f.repo, &["switch", "-c", "topic/side"]);
+    check(&fast, "@ topic/side", false);
+    git(&f.repo, &["config", "oh-my-zsh.hide-status", "true"]);
+    assert!(!collect(&fast, &OPTS).needs_refresh);
+    assert!(git_segment(&fast).is_none());
+    assert!(!f.root.join("spawned").exists());
+}
+
+#[test]
+fn fast_handles_unborn_worktree_and_detached_tag_with_live_operations() {
+    let f = Fixture::new();
+    git(&f.repo, &["worktree", "add", "-b", "side", "../linked"]);
+    let mut input = CollectInput {
+        cwd: f.root.join("linked"),
+        ..f.input()
+    };
+    fs::write(input.cwd.join("file"), "dirty").unwrap();
+    check(&input, "@ side *", true);
+    input.mode = CollectMode::Fast;
+    git(&f.repo, &["pack-refs", "--all", "--prune"]);
+    check(&input, "@ side *", true);
+    git(&input.cwd, &["commit", "-am", "next"]);
+    check(&input, "@ side", false);
+    git(&f.repo, &["checkout", "--detach"]);
+    git(&f.repo, &["tag", "release"]);
+    input = f.input();
+    check(&input, "tag: release", false);
+    input.mode = CollectMode::Fast;
+    fs::write(f.repo.join(".git/MERGE_HEAD"), "").unwrap();
+    check(&input, "tag: release >M<", false);
+    fs::write(f.repo.join(".git/HEAD"), "a".repeat(64)).unwrap();
+    check(&input, "# aaaaaaa >M<", false);
+    git(&f.root, &["init", "--template=", "-b", "fresh", "empty"]);
+    input.cwd = f.root.join("empty");
+    fs::write(input.cwd.join("new"), "x").unwrap();
+    input.mode = CollectMode::Full;
+    check(&input, "@ fresh *", true);
+    input.mode = CollectMode::Fast;
+    check(&input, "@ fresh *", true);
+}
+
+#[test]
+fn failed_and_timed_out_status_never_replace_a_good_snapshot() {
+    let f = Fixture::new();
+    let mut full = f.input();
+    full.git_program = f.script("echo '# branch.ab +2 -3'; echo '1 MM file'");
+    check(&full, "@ main ^v*+", true);
+    let fast = CollectInput {
+        mode: CollectMode::Fast,
+        ..full.clone()
+    };
+    full.git_timeout = Duration::from_millis(100);
+    for action in ["exit 1", "exec sleep 5"] {
+        full.git_program = f.script(&format!("echo '? partial'; {action}"));
+        check(&full, "@ main", false);
+        check(&fast, "@ main ^v*+", true);
+    }
+}
+
+#[test]
+fn insecure_directory_corrupt_or_symlinked_snapshot_degrades_to_miss() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let f = Fixture::new();
+    let mut full = f.input();
+    let cache = full.cache_dir.clone();
+    fs::write(f.repo.join("file"), "changed").unwrap();
+    check(&full, "@ main *", true);
+    let fast = CollectInput {
+        mode: CollectMode::Fast,
+        ..full.clone()
+    };
+    let file = fs::read_dir(&cache)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        cache.metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let good = fs::read_to_string(&file).unwrap();
+    assert!(!good.contains('\x1b'));
+    fs::write(f.repo.join("file"), "hello\n").unwrap();
+    for mode in [0o777, 0o720, 0o702] {
+        fs::set_permissions(&cache, fs::Permissions::from_mode(mode)).unwrap();
+        check(&fast, "@ main", false);
+        check(&full, "@ main", false);
+        assert_eq!(fs::read_to_string(&file).unwrap(), good);
+    }
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = f.root.join("link");
+    symlink(&cache, &link).unwrap();
+    for path in [&link, &link.join(""), &link.join(".")] {
+        assert!(!agnost::cache::is_secure(path), "{}", path.display());
+    }
+    full.cache_dir = link;
+    check(&full, "@ main", false);
+    full.mode = CollectMode::Fast;
+    check(&full, "@ main", false);
+    check(&fast, "@ main *", true);
+    for bad in [
+        vec![0xff],
+        good.replacen("agnost-v1", "agnost-v2", 1).into_bytes(),
+        good.replace("0010\n", "101x\n").into_bytes(),
+        vec![b'x'; 16385],
+    ] {
+        fs::write(&file, bad).unwrap();
+        check(&fast, "@ main", false);
+    }
+    let target = f.root.join("target");
+    fs::write(&target, &good).unwrap();
+    fs::remove_file(&file).unwrap();
+    symlink(&target, &file).unwrap();
+    check(&fast, "@ main", false);
+    check(&f.input(), "@ main", false);
+    assert_eq!(fs::read_to_string(target).unwrap(), good);
+    assert!(!file.is_symlink());
 }

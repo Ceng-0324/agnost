@@ -1,11 +1,20 @@
-//! Unix prompt collection. Only Git runs on a worker; all text is still plain IR.
+//! Unix prompt collection. Only live Git runs on a worker; all text is still plain IR.
 mod context;
 mod dir;
 mod env;
 mod git;
+mod process;
 mod status;
+mod toolchain;
 
-use std::{io, path::PathBuf, thread, time::Duration};
+use std::{
+    fs::OpenOptions,
+    io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+    thread,
+    time::Duration,
+};
 
 use crate::{
     config::RenderOptions,
@@ -14,11 +23,21 @@ use crate::{
     user_config::{DirConfig, ToolchainConfig, UserConfig},
 };
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CollectMode {
+    #[default]
+    Full,
+    /// Filesystem and snapshot reads only, never launch a command.
+    Fast,
+}
+
 /// A single prompt's inputs. Use `from_process` for live metadata, then supply
 /// the shell's exit code, job count and command duration. For fixtures, use
 /// `Default` with an absolute `cwd` and an explicit clock or `show_time = false`.
 #[derive(Debug, Clone)]
 pub struct CollectInput {
+    pub mode: CollectMode,
+    pub cache_dir: PathBuf,
     pub segments: Vec<SegmentKind>,
     pub dir: DirConfig,
     pub toolchains: ToolchainConfig,
@@ -53,6 +72,8 @@ impl Default for CollectInput {
 impl CollectInput {
     pub fn with_config(config: UserConfig) -> Self {
         Self {
+            mode: CollectMode::Full,
+            cache_dir: crate::cache::root(),
             segments: config.segments,
             dir: config.dir,
             toolchains: config.toolchains,
@@ -88,11 +109,11 @@ impl CollectInput {
         let mut input = Self::with_config(config);
         if input.segments.contains(&SegmentKind::Dir)
             || input.segments.contains(&SegmentKind::Git)
-            || (input.toolchains.enabled && input.segments.contains(&SegmentKind::Toolchain))
+            || input.tools_enabled()
         {
             input.cwd = std::env::current_dir()?;
         }
-        if input.segments.contains(&SegmentKind::Dir) {
+        if input.segments.contains(&SegmentKind::Dir) || input.tools_enabled() {
             input.home_dir = std::env::var_os("HOME")
                 .filter(|s| !s.is_empty())
                 .map(Into::into);
@@ -112,6 +133,12 @@ impl CollectInput {
             || context::username(uid).unwrap_or_else(|| uid.to_string()),
         );
         Ok(input)
+    }
+
+    fn tools_enabled(&self) -> bool {
+        self.toolchains.enabled
+            && self.segments.contains(&SegmentKind::Toolchain)
+            && !self.toolchains.detect.is_empty()
     }
 
     fn read_vars(
@@ -141,6 +168,9 @@ impl CollectInput {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectedPrompt {
+    /// Only Fast can defer work: visible Git (even on hit), or an installed
+    /// project tool without a cached version. Full never requests a retry.
+    pub needs_refresh: bool,
     pub segments: Vec<Segment>,
     pub right: RightPromptInfo,
     pub last_exit_ok: bool,
@@ -148,11 +178,18 @@ pub struct CollectedPrompt {
 
 pub fn collect(input: &CollectInput, opts: &RenderOptions<'_>) -> CollectedPrompt {
     use SegmentKind::*;
+    let tools = input.tools_enabled();
+    let git_enabled = input.segments.contains(&Git);
+    let repo = (git_enabled || tools)
+        .then(|| git::discover(&input.cwd))
+        .flatten();
+    let git = repo.as_ref().filter(|_| git_enabled);
     thread::scope(|scope| {
-        let worker = input
-            .segments
-            .contains(&Git)
-            .then(|| thread::Builder::new().spawn_scoped(scope, || git::segment(input, opts)));
+        let read_git = || git.and_then(|repo| git::segment(input, opts, repo));
+        let worker = (git.is_some() && input.mode == CollectMode::Full)
+            .then(|| thread::Builder::new().spawn_scoped(scope, read_git).ok())
+            .flatten();
+        let mut needs_refresh = false;
         let mut segments = Vec::with_capacity(input.segments.len());
         let mut git_position = None;
         for (i, kind) in input.segments.iter().enumerate() {
@@ -162,7 +199,13 @@ pub fn collect(input: &CollectInput, opts: &RenderOptions<'_>) -> CollectedPromp
             match kind {
                 Status => segments.extend(status::segment(input, opts)),
                 Env => segments.extend(env::segment(input, opts.palette)),
-                Toolchain => {} // Stage 5: opt-in cached project versions.
+                Toolchain if tools => {
+                    let (segment, pending) =
+                        toolchain::segment(input, opts, repo.as_ref().map(|r| r.root));
+                    needs_refresh |= pending;
+                    segments.extend(segment);
+                }
+                Toolchain => {}
                 Context => segments.extend(context::segment(input, opts.palette)),
                 Dir => segments.push(dir::segment(input, opts)),
                 Git => git_position = Some(segments.len()),
@@ -180,21 +223,41 @@ pub fn collect(input: &CollectInput, opts: &RenderOptions<'_>) -> CollectedPromp
             },
         };
         // A thread resource limit shouldn't prevent displaying the prompt.
-        if let (Some(worker), Some(index)) = (worker, git_position) {
-            let git = match worker {
-                Ok(handle) => handle.join().expect("Git collector panicked"),
-                Err(_) => git::segment(input, opts),
+        if let Some(index) = git_position {
+            let segment = match worker {
+                Some(handle) => handle.join().expect("Git collector panicked"),
+                None => read_git(),
             };
-            if let Some(segment) = git {
+            if let Some(segment) = segment {
+                needs_refresh |= input.mode == CollectMode::Fast;
                 segments.insert(index, segment);
             }
         }
         CollectedPrompt {
+            needs_refresh,
             segments,
             right,
             last_exit_ok: input.exit_code == 0,
         }
     })
+}
+
+// Repository metadata and version selectors are untrusted. Never wait for a
+// FIFO writer; cap even regular files that grow after fstat.
+fn read_bounded(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut data = Vec::with_capacity(meta.len() as usize);
+    if file.take(limit + 1).read_to_end(&mut data)? as u64 > limit {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(data)
 }
 
 fn local_clock() -> Option<String> {

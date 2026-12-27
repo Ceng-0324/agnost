@@ -1,61 +1,185 @@
-//! Read a usable ref before starting Git. Status and optional tag resolution
-//! share one deadline, including stdout draining and waiting for exit.
+//! Git metadata is always live. Only successfully completed status is cached.
 use std::{
     ffi::OsStr,
-    fs::{self, OpenOptions},
-    io::{self, Read},
-    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawFd, process::CommandExt},
+    fs, io,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+    process::Command,
 };
 
-use super::CollectInput;
+use super::{CollectInput, CollectMode, process::Budget};
 use crate::{
+    cache::{Directory, Key},
     config::RenderOptions,
     segment::{Segment, SegmentKind, Span},
     theme::GlyphSet,
 };
 
-enum HeadRef {
-    Branch(String),
-    Detached(String),
-    Tag(String),
+pub(super) struct Repo<'a> {
+    pub root: &'a Path,
+    dir: PathBuf,
 }
 
-impl HeadRef {
-    fn read(dir: &Path) -> Option<Self> {
-        let bytes = metadata_file(&dir.join("HEAD"))?;
-        let head = bytes.trim_ascii_end();
-        if let Some(name) = head
-            .strip_prefix(b"ref: refs/heads/")
-            .filter(|s| !s.is_empty())
-        {
-            Some(Self::Branch(String::from_utf8_lossy(name).into_owned()))
-        } else if matches!(head.len(), 40 | 64) && head.iter().all(u8::is_ascii_hexdigit) {
-            Some(Self::Detached(
-                String::from_utf8_lossy(&head[..7]).into_owned(),
-            ))
-        } else {
-            None
+fn oid(bytes: &[u8]) -> Option<String> {
+    (matches!(bytes.len(), 40 | 64) && bytes.iter().all(u8::is_ascii_hexdigit))
+        .then(|| String::from_utf8_lossy(bytes).into_owned())
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.chars().any(|c| c.is_control() || c.is_whitespace())
+        && name
+            .split('/')
+            .all(|s| !s.is_empty() && !s.starts_with('.'))
+}
+
+// Absence is a valid unborn branch. Bad or oversized metadata isn't: never
+// reuse an ambiguous None == None prediction for an unreadable ref.
+fn branch_oid(dir: &Path, common: &Path, name: &str) -> io::Result<Option<String>> {
+    let reference = format!("refs/heads/{name}");
+    for base in std::iter::once(dir).chain((common != dir).then_some(common)) {
+        match read_metadata(&base.join(&reference)) {
+            Ok(bytes) => {
+                return oid(bytes.trim_ascii_end())
+                    .map(Some)
+                    .ok_or(io::ErrorKind::InvalidData.into());
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
         }
     }
+    match read_metadata(&common.join("packed-refs")) {
+        Ok(data) => {
+            for line in data.split(|&b| b == b'\n') {
+                if let Some(value) = line
+                    .strip_suffix(reference.as_bytes())
+                    .and_then(|p| p.strip_suffix(b" "))
+                {
+                    return oid(value)
+                        .map(Some)
+                        .ok_or(io::ErrorKind::InvalidData.into());
+                }
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e),
+    }
+    Ok(None)
 }
 
-// Don't block on a FIFO or allocate arbitrary amounts for a bogus .git file.
-fn metadata_file(path: &Path) -> Option<Vec<u8>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
+struct GitSnapshot {
+    head_ref: String,
+    head_oid: Option<String>,
+    status: Status,
+    tag: Option<String>,
+}
+
+impl GitSnapshot {
+    fn current(dir: &Path, common: &Path) -> Option<(Self, bool)> {
+        let data = read_metadata(&dir.join("HEAD")).ok()?;
+        let head = data.trim_ascii_end();
+        let (head_ref, head_oid, cacheable) =
+            if let Some(bytes) = head.strip_prefix(b"ref: refs/heads/") {
+                let name = String::from_utf8_lossy(bytes);
+                if !valid_name(&name) {
+                    return None;
+                }
+                let id = branch_oid(dir, common, &name);
+                let cacheable = id.is_ok() && name.as_bytes() == bytes;
+                (name.into_owned(), id.ok().flatten(), cacheable)
+            } else {
+                ("HEAD".to_owned(), Some(oid(head)?), true)
+            };
+        Some((
+            Self {
+                head_ref,
+                head_oid,
+                status: Status::default(),
+                tag: None,
+            },
+            cacheable,
+        ))
     }
-    let mut data = Vec::new();
-    file.take(1024 * 1024).read_to_end(&mut data).ok()?;
-    Some(data)
+
+    fn encode(&self) -> String {
+        let s = &self.status;
+        format!(
+            "{}\n{}\n{}{}{}{}\n{}\n",
+            self.head_ref,
+            self.head_oid.as_deref().unwrap_or_default(),
+            s.ahead as u8,
+            s.behind as u8,
+            s.dirty as u8,
+            s.staged as u8,
+            self.tag.as_deref().unwrap_or_default()
+        )
+    }
+
+    fn apply(&mut self, text: &str) {
+        let mut fields = text.split('\n');
+        if fields.next() != Some(&self.head_ref)
+            || fields.next() != Some(self.head_oid.as_deref().unwrap_or_default())
+        {
+            return;
+        }
+        let (Some(bits), Some(tag), Some(""), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            return;
+        };
+        if bits.len() != 4 || !bits.bytes().all(|b| matches!(b, b'0' | b'1')) {
+            return;
+        }
+        if !tag.is_empty() {
+            if self.head_ref != "HEAD" || !valid_name(tag) {
+                return;
+            }
+            self.tag = Some(tag.to_owned());
+        }
+        let flags = bits.as_bytes();
+        self.status = Status {
+            ahead: flags[0] == b'1',
+            behind: flags[1] == b'1',
+            dirty: flags[2] == b'1',
+            staged: flags[3] == b'1',
+        };
+    }
+
+    fn probe(&mut self, input: &CollectInput) -> bool {
+        let budget = Budget::new(input.git_timeout);
+        let command = || {
+            let mut cmd = Command::new(&input.git_program);
+            cmd.current_dir(&input.cwd).arg("--no-optional-locks");
+            cmd
+        };
+        let untracked = if input.disable_untracked_files_dirty {
+            "-uno"
+        } else {
+            "-unormal"
+        };
+        let mut status = Status::default();
+        if !budget.run(
+            command().args(["status", "--porcelain=v2", "--branch", untracked]),
+            |line| status.parse(line),
+        ) {
+            return false;
+        }
+        self.status = status;
+        if self.head_ref == "HEAD" {
+            let mut tag = String::new();
+            if budget.run(
+                command().args(["describe", "--exact-match", "--tags", "HEAD"]),
+                |line| tag = String::from_utf8_lossy(line).into_owned(),
+            ) && valid_name(&tag)
+            {
+                self.tag = Some(tag);
+            }
+        }
+        true
+    }
+}
+
+fn read_metadata(path: &Path) -> io::Result<Vec<u8>> {
+    super::read_bounded(path, 1024 * 1024)
 }
 
 fn resolve(base: &Path, value: &[u8]) -> Option<PathBuf> {
@@ -63,12 +187,17 @@ fn resolve(base: &Path, value: &[u8]) -> Option<PathBuf> {
     (!path.is_empty()).then(|| base.join(OsStr::from_bytes(path)))
 }
 
-fn discover(cwd: &Path) -> Option<PathBuf> {
+pub(super) fn discover(cwd: &Path) -> Option<Repo<'_>> {
     for root in cwd.ancestors() {
         let dot = root.join(".git");
         match fs::metadata(&dot) {
-            Ok(meta) if meta.is_dir() => return Some(dot),
-            Ok(_) => return resolve(root, metadata_file(&dot)?.strip_prefix(b"gitdir: ")?),
+            Ok(meta) if meta.is_dir() => return Some(Repo { root, dir: dot }),
+            Ok(_) => {
+                return Some(Repo {
+                    root,
+                    dir: resolve(root, read_metadata(&dot).ok()?.strip_prefix(b"gitdir: ")?)?,
+                });
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(_) => return None,
         }
@@ -77,7 +206,7 @@ fn discover(cwd: &Path) -> Option<PathBuf> {
 }
 
 fn hide_status(path: &Path) -> bool {
-    let Some(data) = metadata_file(path) else {
+    let Ok(data) = read_metadata(path) else {
         return false;
     };
     let mut in_section = false;
@@ -95,12 +224,6 @@ fn hide_status(path: &Path) -> bool {
         }
     }
     false
-}
-
-fn hidden(dir: &Path) -> bool {
-    let common = metadata_file(&dir.join("commondir")).and_then(|s| resolve(dir, &s));
-    hide_status(&common.as_deref().unwrap_or(dir).join("config"))
-        || hide_status(&dir.join("config.worktree"))
 }
 
 fn operation(dir: &Path) -> Option<&'static str> {
@@ -173,47 +296,60 @@ impl Status {
     }
 }
 
-pub(super) fn segment(input: &CollectInput, opts: &RenderOptions<'_>) -> Option<Segment> {
-    let dir = discover(&input.cwd)?;
-    if hidden(&dir) {
+pub(super) fn segment(
+    input: &CollectInput,
+    opts: &RenderOptions<'_>,
+    repo: &Repo<'_>,
+) -> Option<Segment> {
+    let dir = &repo.dir;
+    let common = match read_metadata(&dir.join("commondir")) {
+        Ok(data) => Some(resolve(dir, &data)?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    let common = common.as_deref().unwrap_or(dir);
+    if hide_status(&common.join("config")) || hide_status(&dir.join("config.worktree")) {
         return None;
     }
-    let mut head = HeadRef::read(&dir)?;
-    let mode = operation(&dir);
-    let mut status = Status::default();
-    let untracked = if input.disable_untracked_files_dirty {
-        "-uno"
-    } else {
-        "-unormal"
+    let (mut snapshot, cacheable) = GitSnapshot::current(dir, common)?;
+    let mode = operation(dir);
+    let cache = || {
+        if !cacheable {
+            return None;
+        }
+        let key = Key::new(
+            "git",
+            (
+                dir.canonicalize().ok()?,
+                input.disable_untracked_files_dirty,
+            ),
+        );
+        Some((Directory::open(&input.cache_dir)?, key))
     };
-    let start = Instant::now();
-    if !run(
-        input,
-        start,
-        &["status", "--porcelain=v2", "--branch", untracked],
-        |line| status.parse(line),
-    ) {
-        // A timed-out/failed process may already have emitted partial output.
-        status = Status::default();
-    } else if matches!(head, HeadRef::Detached(_)) {
-        let mut tag = String::new();
-        if run(
-            input,
-            start,
-            &["describe", "--exact-match", "--tags", "HEAD"],
-            |line| {
-                tag = String::from_utf8_lossy(line).into_owned();
-            },
-        ) && !tag.is_empty()
-        {
-            head = HeadRef::Tag(tag);
+    match input.mode {
+        CollectMode::Fast => {
+            if let Some((cache, key)) = cache()
+                && let Some(text) = cache.read(&key)
+            {
+                snapshot.apply(&text);
+            }
+        }
+        CollectMode::Full => {
+            if snapshot.probe(input)
+                && let Some((cache, key)) = cache()
+            {
+                cache.write(&key, &snapshot.encode());
+            }
         }
     }
+    let status = snapshot.status;
     let (g, p) = (opts.glyphs, opts.palette);
-    let (glyph, name) = match head {
-        HeadRef::Branch(name) => (g.branch, name),
-        HeadRef::Tag(name) => (g.tag, name),
-        HeadRef::Detached(name) => (g.detached, name),
+    let (glyph, name) = if let Some(tag) = snapshot.tag.as_deref() {
+        (g.tag, tag)
+    } else if snapshot.head_ref == "HEAD" {
+        (g.detached, &snapshot.head_oid.as_deref()?[..7])
+    } else {
+        (g.branch, snapshot.head_ref.as_str())
     };
     let (bg, fg) = if status.dirty || status.staged {
         (p.git_dirty_bg, p.git_dirty_fg)
@@ -235,102 +371,6 @@ pub(super) fn segment(input: &CollectInput, opts: &RenderOptions<'_>) -> Option<
         ))]);
     }
     Some(segment)
-}
-
-fn run(input: &CollectInput, start: Instant, args: &[&str], line: impl FnMut(&[u8])) -> bool {
-    if start.elapsed() >= input.git_timeout {
-        return false;
-    }
-    let Ok(mut child) = Command::new(&input.git_program)
-        .current_dir(&input.cwd)
-        .arg("--no-optional-locks")
-        .args(args)
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-    match drain_and_wait(&mut child, start, input.git_timeout, line) {
-        Ok(success) => success,
-        Err(_) => {
-            // SAFETY: process_group(0) created a private group led by this
-            // still-unreaped child. Helpers may hold the pipe open too.
-            unsafe {
-                libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-            false
-        }
-    }
-}
-
-fn drain_and_wait(
-    child: &mut Child,
-    start: Instant,
-    timeout: Duration,
-    mut line: impl FnMut(&[u8]),
-) -> io::Result<bool> {
-    let mut stdout = child.stdout.take().unwrap();
-    let mut fd = libc::pollfd {
-        fd: stdout.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    let mut buf = [0; 16384];
-    let mut partial = Vec::new();
-    loop {
-        let remaining = timeout.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        // Only one reader. A read after POLLIN/HUP returns available bytes
-        // or EOF; check the deadline even when the writer never pauses.
-        let ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
-        // SAFETY: fd describes one live, borrowed pipe for the whole call.
-        let ready = unsafe { libc::poll(&mut fd, 1, ms) };
-        if ready < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e);
-        }
-        if ready == 0 {
-            continue;
-        }
-        let n = stdout.read(&mut buf)?;
-        if n == 0 {
-            if !partial.is_empty() {
-                line(&partial);
-            }
-            break;
-        }
-        // Only record prefixes matter for status. Bound memory even for a
-        // broken executable writing an endless line without a newline.
-        for part in buf[..n].split_inclusive(|&b| b == b'\n') {
-            let text = part.strip_suffix(b"\n").unwrap_or(part);
-            partial.extend_from_slice(&text[..text.len().min(8192 - partial.len())]);
-            if text.len() != part.len() {
-                line(&partial);
-                partial.clear();
-            }
-        }
-    }
-    // EOF alone doesn't mean the child exited: it can close fd 1 and hang.
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(status.success());
-        }
-        let remaining = timeout.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        thread::sleep(remaining.min(Duration::from_micros(100)));
-    }
 }
 
 #[cfg(test)]

@@ -28,6 +28,8 @@
 //! through a fixed parameter reference rather than using it as shell source.
 
 #[cfg(unix)]
+pub mod cache;
+#[cfg(unix)]
 pub mod collect;
 pub mod config;
 pub mod render;
