@@ -2,6 +2,11 @@
 
 > A fast, zero-clutter segmented prompt engine in Rust — modern rewrite of [`agnoster-zsh-theme`](https://github.com/agnoster/agnoster-zsh-theme).
 
+**Stage 1:** The rendering library is ready. See [`src/lib.rs`](src/lib.rs) for a
+minimal example and run `cargo test` to check it. The binary currently exposes
+only `--help` and `--version`. Live collectors (Stage 2), Zsh hooks and CLI
+commands (Stage 3) are planned; the latency target below is not yet measured.
+
 ## Why `agnost`?
 
 The original `agnoster-zsh-theme` pioneered contextual Powerline prompts, but suffered from synchronous `git` subprocess storms, stateful `echo -n` rendering, fixed 8-color dependency on terminal Solarized profiles, and broken glyphs on bare SSH/TTY terminals.
