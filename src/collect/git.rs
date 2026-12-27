@@ -296,11 +296,12 @@ impl Status {
     }
 }
 
-pub(super) fn segment(
-    input: &CollectInput,
-    opts: &RenderOptions<'_>,
-    repo: &Repo<'_>,
-) -> Option<Segment> {
+pub(super) struct Facts {
+    snapshot: GitSnapshot,
+    mode: Option<&'static str>,
+}
+
+pub(super) fn capture(input: &CollectInput, repo: &Repo<'_>) -> Option<Facts> {
     let dir = &repo.dir;
     let common = match read_metadata(&dir.join("commondir")) {
         Ok(data) => Some(resolve(dir, &data)?),
@@ -334,15 +335,21 @@ pub(super) fn segment(
                 snapshot.apply(&text);
             }
         }
-        CollectMode::Full => {
+        CollectMode::Full | CollectMode::Preview => {
             if snapshot.probe(input)
+                && input.mode == CollectMode::Full
                 && let Some((cache, key)) = cache()
             {
                 cache.write(&key, &snapshot.encode());
             }
         }
     }
-    let status = snapshot.status;
+    Some(Facts { snapshot, mode })
+}
+
+pub(super) fn segment(facts: &Facts, opts: &RenderOptions<'_>) -> Option<Segment> {
+    let snapshot = &facts.snapshot;
+    let status = &snapshot.status;
     let (g, p) = (opts.glyphs, opts.palette);
     let (glyph, name) = if let Some(tag) = snapshot.tag.as_deref() {
         (g.tag, tag)
@@ -356,7 +363,7 @@ pub(super) fn segment(
     } else {
         (p.git_clean_bg, p.git_clean_fg)
     };
-    let suffix = status.suffix(g, mode);
+    let suffix = status.suffix(g, facts.mode);
     let mut segment = Segment::new(
         SegmentKind::Git,
         bg,

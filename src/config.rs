@@ -9,8 +9,21 @@ pub enum ThemeName {
     #[default]
     PolishDark,
     Nord,
+    #[value(alias = "catppuccin-mocha")]
     Catppuccin,
+    #[value(alias = "solarized-dark")]
     Solarized,
+    TokyoNight,
+    #[value(alias = "gruvbox-dark")]
+    Gruvbox,
+    CatppuccinLatte,
+    SolarizedLight,
+}
+
+impl ThemeName {
+    pub const fn is_light(self) -> bool {
+        matches!(self, Self::CatppuccinLatte | Self::SolarizedLight)
+    }
 }
 
 impl FromStr for ThemeName {

@@ -1,4 +1,7 @@
-use std::{fmt::Write, path::Path};
+mod studio;
+mod terminal;
+
+use std::{fmt::Write, io, path::Path};
 
 use agnost::{
     config::{LayoutMode, RenderOptions, SeparatorStyle, ShellTarget, ThemeName},
@@ -8,8 +11,37 @@ use agnost::{
 };
 use clap::ValueEnum;
 
+pub fn interactive(
+    prompt: &crate::Prompt,
+    cols: Option<usize>,
+    path: Option<&Path>,
+) -> io::Result<String> {
+    terminal::check_tty()?;
+    let (mut config, path) = UserConfig::load_for_edit(path)?;
+    config.apply_env();
+    prompt.apply(&mut config);
+    let target = path.to_string_lossy().replace(char::is_control, "?");
+    let mut studio = studio::Studio::new(config);
+    let workspace = studio::Workspace::capture(&studio.config)?;
+    if !terminal::run(&mut studio, &workspace, &target, cols)? {
+        return Ok(String::new());
+    }
+    studio
+        .config
+        .save(&path)
+        .map_err(|e| io::Error::new(e.kind(), format!("{target}: {e}")))?;
+    Ok(format!(
+        "Saved configuration to {target} (active on next prompt)\n"
+    ))
+}
+
 // Fixed plain IR: the gallery never consults the viewer's repository or clock.
-fn examples(config: &UserConfig, opts: &RenderOptions<'_>, cols: usize) -> [String; 3] {
+fn examples(
+    config: &UserConfig,
+    opts: &RenderOptions<'_>,
+    cols: usize,
+    studio: bool,
+) -> [String; 3] {
     let (p, g) = (opts.palette, opts.glyphs);
     let env = |name| Segment::new(SegmentKind::Env, p.env_bg, p.env_fg, vec![Span::new(name)]);
     let dir = |path: &str| config.dir.segment(Path::new(path), opts);
@@ -43,7 +75,7 @@ fn examples(config: &UserConfig, opts: &RenderOptions<'_>, cols: usize) -> [Stri
         SegmentKind::Context,
         p.context_bg,
         p.context_fg,
-        vec![Span::new("jaxson@prod")],
+        vec![Span::new(if studio { "user@prod" } else { "jaxson@prod" })],
     );
     let mut right = RightPromptInfo {
         duration: None,
@@ -53,28 +85,49 @@ fn examples(config: &UserConfig, opts: &RenderOptions<'_>, cols: usize) -> [Stri
     if config.show_conda_base {
         daily.push(env("base"));
     }
-    if config.toolchains.enabled
-        && let Some(tool) = config.toolchains.detect.first()
-    {
-        let version = match tool {
-            Toolchain::Rust => "1.99",
-            Toolchain::Node => "22.11",
-            Toolchain::Go => "1.24",
+    let mut slow = vec![dir("~/projects/ml/models/training"), dirty];
+    let mut polyglot = false;
+    if config.toolchains.enabled && !config.toolchains.detect.is_empty() {
+        let label = |tool: &Toolchain| {
+            let version = match tool {
+                Toolchain::Rust => "1.99",
+                Toolchain::Node => "22.11",
+                Toolchain::Go => "1.24",
+            };
+            format!("{} {version}", tool.label())
         };
         daily.push(Segment::new(
             SegmentKind::Toolchain,
             p.toolchain_bg,
             p.toolchain_fg,
-            vec![Span::new(format!("{} {version}", tool.label()))],
+            vec![Span::new(label(&config.toolchains.detect[0]))],
         ));
+        if studio && config.segments.contains(&SegmentKind::Toolchain) {
+            polyglot = true;
+            let labels = config
+                .toolchains
+                .detect
+                .iter()
+                .map(label)
+                .collect::<Vec<_>>();
+            slow.push(Segment::new(
+                SegmentKind::Toolchain,
+                p.toolchain_bg,
+                p.toolchain_fg,
+                vec![Span::new(labels.join(if g.divider.is_ascii() {
+                    " / "
+                } else {
+                    " · "
+                }))],
+            ));
+        }
+    }
+    if !polyglot {
+        slow.push(env("torch"));
     }
     let daily = sample(daily, Some(&right), true);
     right.duration = (config.threshold_ms <= 3400).then(|| "3.4s".into());
-    let slow = sample(
-        vec![env("torch"), dir("~/projects/ml/models/training"), dirty],
-        Some(&right),
-        true,
-    );
+    let slow = sample(slow, Some(&right), true);
     let ssh = sample(vec![error, remote, dir("/srv/app")], None, false);
     [daily, slow, ssh]
 }
@@ -85,7 +138,7 @@ pub fn gallery(config: &UserConfig, cols: usize) -> String {
         let palette = config.palette.apply(theme);
         let opts = config.options(&palette, ShellTarget::Raw);
         writeln!(output, "\n{theme}").unwrap();
-        for line in examples(config, &opts, cols) {
+        for line in examples(config, &opts, cols, false) {
             writeln!(output, "{line}").unwrap();
         }
     }
@@ -99,7 +152,7 @@ pub fn gallery(config: &UserConfig, cols: usize) -> String {
         let mut opts = config.options(&palette, ShellTarget::Raw);
         opts.layout = LayoutMode::SingleLine;
         opts.glyphs = style.resolve().glyphs();
-        let [daily, ..] = examples(config, &opts, cols.saturating_sub(7));
+        let [daily, ..] = examples(config, &opts, cols.saturating_sub(7), false);
         writeln!(output, "{label:7}{daily}").unwrap();
     }
     output

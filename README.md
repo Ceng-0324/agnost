@@ -14,6 +14,7 @@ From this checkout on Unix, with a Rust toolchain supporting edition 2024:
 cargo install --locked --path .
 # Ensure ~/.cargo/bin is on PATH.
 agnost preview
+agnost preview -i
 agnost doctor
 ```
 
@@ -71,7 +72,8 @@ agnost config check
 `render`, `init zsh`, `preview`, `doctor` and `config check` look for
 `--config PATH`, then nonempty `$AGNOST_CONFIG`, then
 `${XDG_CONFIG_HOME:-$HOME/.config}/agnost/config.toml`. Only a missing
-implicit file is ignored. `config check` prints the active source and
+implicit file is ignored, except when creating a file in the interactive
+studio. `config check` prints the active source and
 settings; `config default` ignores the current configuration entirely.
 
 Explicit flags take precedence over `AGNOST_THEME` and `AGNOST_ASCII=1`,
@@ -109,6 +111,53 @@ dir_bg = "#005f87"  # automatic nearest xterm-256 fallback
   `#` starts comments outside quotes. Unknown keys, duplicate keys/tables and
   malformed values are errors with `path:line` diagnostics.
 
+## Interactive theme studio
+
+```sh
+agnost preview -i
+agnost preview --interactive --theme catppuccin-latte --separator round
+agnost preview -i --config ./try-agnost.toml --cols 80
+```
+
+Both stdin and stdout must be terminals. Compare the current workspace with
+a clean day-to-day prompt, a dirty branch with a 3.4s command and optional
+polyglot versions, and a remote exit 127. Resize the terminal to see the
+same folding as `render`; `--cols` pins the preview width. Without `-i`,
+`preview` still prints a static, pipe-friendly gallery without probing your project.
+
+| Terminal background | Themes |
+| --- | --- |
+| Dark | `polish-dark` (default), `nord`, `catppuccin` (Mocha), `solarized`, `tokyo-night`, `gruvbox` |
+| Light | `catppuccin-latte`, `solarized-light` |
+
+All eight support TrueColor and ANSI 256. `catppuccin-mocha`, `solarized-dark`
+and `gruvbox-dark` are accepted aliases. Saving writes the canonical names.
+The badge describes the intended background; it does not change your terminal.
+
+| Keys | Action |
+| --- | --- |
+| ↑ / ↓ or `k` / `j` | Previous / next theme, wrapping at either end |
+| ← / → or `h` / `l`, Tab | Cycle `auto`, `sharp`, `round`, `ascii` |
+| `m` / `t` | Toggle one/two lines / transient history |
+| `v` / `b` / `c` | Toggle project versions / Conda base / clock |
+| `p` | Toggle loaded `[palette]` overrides. **Saving while off removes them.** |
+| `r` | Reset to the opening settings, including environment and CLI overrides |
+| Enter or `s` | Save and exit |
+| `q`, Esc or Ctrl-C | Exit without saving |
+
+The studio takes one snapshot on startup. To make `v` instantaneous it probes
+detected project tools **even when initially hidden** if `toolchain` is in
+`segments`. Use a trusted `PATH`; set `[toolchains] timeout_ms = 0` to prevent
+version probes. No key or resize launches a subprocess. The live preview
+respects omitted segments, detection order, directory rules and time thresholds.
+
+Save writes the effective settings to the config path shown at the bottom,
+creating missing directories and atomically replacing a regular file. Symlink
+targets are refused. Settings outside the studio are retained, but the TOML is
+regenerated, not edited in place: custom comments and formatting are not kept.
+Zsh reads the file on the next prompt; environment and init flags still take
+precedence. Use `agnost config check` to inspect the result.
+
 ## Customize
 
 `agnost init zsh` and `agnost render` share these options:
@@ -116,7 +165,7 @@ dir_bg = "#005f87"  # automatic nearest xterm-256 fallback
 | Option | Values and defaults |
 | --- | --- |
 | `--config` | Explicit path to a config file. |
-| `--theme` | `polish-dark` (default), `nord`, `catppuccin`, `solarized`. A valid `AGNOST_THEME` supplies the default. |
+| `--theme` | Any of the [eight themes](#interactive-theme-studio). A valid `AGNOST_THEME` supplies the default. |
 | `--separator` | `auto` chooses `sharp` (``), or `ascii` (`>`) for `TERM=linux`, `TERM=dumb` or `AGNOST_ASCII=1`. Choose `round` for `…`. |
 | `--color-mode` | `auto` uses `truecolor` for `COLORTERM` containing `truecolor` or `24bit`, otherwise `ansi256`. Both can be forced. |
 | `--single-line` | Put input after the segments, without a right column. |
@@ -236,6 +285,8 @@ Tests need Git and Zsh (tested with 5.9, including `zsh/zpty`, `zsh/zselect`,
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+# Just the interactive studio's real PTY tests:
+cargo test --test cli preview::pty_
 cargo build --release
 # Process-inclusive table above:
 cargo test --release --test cli end_to_end_latency -- --ignored --nocapture

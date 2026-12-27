@@ -36,11 +36,14 @@ enum Command {
         #[command(subcommand)]
         shell: Shell,
     },
-    /// Compare all themes and separator skins.
+    /// Compare themes and separator skins, or edit settings in a live studio.
     Preview {
         #[command(flatten)]
-        terminal: Terminal,
-        /// Terminal width (defaults to COLUMNS or 92).
+        prompt: Prompt,
+        /// Open the interactive theme studio (requires a TTY).
+        #[arg(short, long)]
+        interactive: bool,
+        /// Force width (studio: live terminal size; otherwise COLUMNS or 92).
         #[arg(long)]
         cols: Option<usize>,
     },
@@ -67,6 +70,9 @@ enum Shell {
     Zsh {
         #[command(flatten)]
         prompt: Prompt,
+        /// Use metadata and snapshots only; never run Git or version probes.
+        #[arg(long)]
+        fast: bool,
         /// Wait for one Full render instead of refreshing asynchronously in ZLE.
         #[arg(long, conflicts_with = "fast")]
         sync: bool,
@@ -74,7 +80,7 @@ enum Shell {
 }
 
 #[derive(Args)]
-struct Terminal {
+struct Prompt {
     /// Show installed project toolchain versions.
     #[arg(long, conflicts_with = "no_toolchains")]
     toolchains: bool,
@@ -85,31 +91,12 @@ struct Terminal {
     separator: Option<SeparatorStyle>,
     #[arg(long, value_enum)]
     color_mode: Option<ColorMode>,
-}
-
-impl Terminal {
-    fn apply(&self, config: &mut UserConfig) {
-        if self.toolchains || self.no_toolchains {
-            config.toolchains.enabled = self.toolchains;
-        }
-        config.separator = self.separator.unwrap_or(config.separator);
-        config.color_mode = self.color_mode.unwrap_or(config.color_mode);
-    }
-}
-
-#[derive(Args)]
-struct Prompt {
-    #[command(flatten)]
-    terminal: Terminal,
     #[arg(long, value_enum)]
     theme: Option<ThemeName>,
-    /// Use metadata and snapshots only; never run Git or version probes.
-    #[arg(long)]
-    fast: bool,
     /// Put input on the segment line and omit the right column.
     #[arg(long)]
     single_line: bool,
-    /// Use a chevron only (with init: fold submitted lines in ZLE).
+    /// Fold submitted lines in ZLE (render: emit only the chevron).
     #[arg(long)]
     transient: bool,
     /// Hide Conda's base environment.
@@ -128,7 +115,11 @@ struct Prompt {
 
 impl Prompt {
     fn apply(&self, config: &mut UserConfig) {
-        self.terminal.apply(config);
+        if self.toolchains || self.no_toolchains {
+            config.toolchains.enabled = self.toolchains;
+        }
+        config.separator = self.separator.unwrap_or(config.separator);
+        config.color_mode = self.color_mode.unwrap_or(config.color_mode);
         config.theme = self.theme.unwrap_or(config.theme);
         if self.single_line {
             config.layout = LayoutMode::SingleLine;
@@ -145,6 +136,9 @@ impl Prompt {
 struct Render {
     #[command(flatten)]
     prompt: Prompt,
+    /// Use metadata and snapshots only; never run Git or version probes.
+    #[arg(long)]
+    fast: bool,
     #[arg(long, value_enum, default_value_t = ShellTarget::Zsh)]
     shell: ShellTarget,
     /// Prefix one line: 1 if a Full pass is needed, otherwise 0.
@@ -199,7 +193,7 @@ impl Render {
         }
         let transient = config.transient;
         let input = CollectInput {
-            mode: if self.prompt.fast {
+            mode: if self.fast {
                 CollectMode::Fast
             } else {
                 CollectMode::Full
@@ -237,16 +231,24 @@ fn run(cli: Cli) -> io::Result<String> {
     ) {
         return Ok(UserConfig::default().to_toml());
     }
+    if let Command::Preview {
+        prompt,
+        cols,
+        interactive: true,
+    } = &cli.command
+    {
+        return preview::interactive(prompt, *cols, cli.config.as_deref());
+    }
     let mut config = UserConfig::load(cli.config.as_deref())
         .map_err(|e| io::Error::new(e.kind(), format!("Config: {e}")))?;
     config.apply_env();
     match cli.command {
         Command::Render(args) => args.run(config),
         Command::Init {
-            shell: Shell::Zsh { prompt, sync },
-        } => shell::zsh::init(&prompt, cli.config.as_deref(), sync || config.sync),
-        Command::Preview { terminal, cols } => {
-            terminal.apply(&mut config);
+            shell: Shell::Zsh { prompt, fast, sync },
+        } => shell::zsh::init(&prompt, cli.config.as_deref(), fast, sync || config.sync),
+        Command::Preview { prompt, cols, .. } => {
+            prompt.apply(&mut config);
             Ok(preview::gallery(&config, columns(cols, 92)))
         }
         Command::Doctor => doctor::report(config),

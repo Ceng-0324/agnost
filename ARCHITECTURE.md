@@ -6,7 +6,7 @@
 
 1. **Sub-5ms Latency & Never-Freeze Guarantee**: Eliminate shell `fork/exec` storms via a single compiled Rust binary with parallel `std::thread::scope` collectors, zero-process `.git/HEAD` metadata parsing, and bounded-timeout `git status --porcelain=v2 --branch`.
 2. **Declarative Segment Pipeline**: Replace stateful streaming (`CURRENT_BG` + `echo -n`) with a pure three-stage pipeline: `Collectors -> Segment IR -> Responsive Layout & Skin Renderer`.
-3. **TrueColor Curated Aesthetics & Font Fallback**: Ship 4 tuned TrueColor (with 256-color fallback) palettes (`polish-dark`, `nord`, `catppuccin`, `solarized`) and 3 separator skins (`sharp`, `round`, `ascii` zero-font fallback), completely free of cartoon emojis.
+3. **TrueColor Curated Aesthetics & Font Fallback**: Ship eight TrueColor palettes (six dark, two light) with tuned 256-color fallbacks and three separator skins (`sharp`, `round`, `ascii` zero-font fallback).
 4. **First-Class Zsh Experience**: Two-line left-aligned input (`╭─` / `╰─❯`), seamless Conda (including `base`) & Python `venv` block integration, CJK-accurate right-aligned slow-command duration & clock, and optional `--transient` history folding.
 
 ---
@@ -18,7 +18,12 @@ src/
 ├── main.rs          # CLI entry point (clap): render, init, preview, doctor
 ├── config.rs        # ThemeName, SeparatorStyle, ColorMode, RenderOptions
 ├── style.rs         # Color (Rgb + ansi256 pair), shell-aware ANSI formatter (zsh %{...%} vs raw)
-├── theme.rs         # Built-in palettes (polish-dark, nord, catppuccin, solarized) & separator glyphs
+├── theme.rs         # Eight built-in palettes, overrides & separator glyphs
+├── user_config.rs   # Config discovery, schema, serialization and atomic save
+├── preview.rs       # Static gallery and shared scenario fixtures
+├── preview/
+│   ├── studio.rs    # Setting transitions, workspace snapshot and frame layout
+│   └── terminal.rs  # TTY guard, resize polling and streaming key decoder
 ├── segment.rs       # Declarative Segment IR (Segment, SegmentKind, Priority, short_spans)
 ├── render.rs        # Segment chain transitions, unicode-width CJK measurement, responsive two-line layout
 ├── cache.rs         # Owner-checked, bounded semantic snapshots
@@ -59,6 +64,14 @@ Each color carries both an exact 24-bit RGB tuple and a curated xterm-256 fallba
 - **`nord`**: Arctic muted palette (`#3b4252`, `#5e81ac` dir, `#a3be8c` clean git, `#ebcb8b` dirty git, `#b48ead` env, `#bf616a` error).
 - **`catppuccin`** (Mocha): (`#89b4fa` dir / `#1e1e2e` fg, `#a6e3a1` clean git, `#f9e2af` dirty git, `#cba6f7` env, `#f38ba8` error).
 - **`solarized`** (Dark): (`#268bd2` dir / `#fdf6e3` fg, `#859900` clean git, `#b58900` dirty git, `#6c71c4` env, `#dc322f` error).
+- **`tokyo-night`** (Dark): `#1a1b26` text on `#7aa2f7` dir, `#9ece6a` clean, `#e0af68` dirty, `#bb9af7` env and `#f7768e` error.
+- **`gruvbox`** (Dark): `#458588` dir, `#98971a` clean, `#d79921` dirty, `#b16286` env, `#cc241d` error.
+- **`catppuccin-latte`** (Light): `#eff1f5` text on `#1e66f5` dir, `#40a02b` clean, `#df8e1d` dirty, `#8839ef` env and `#d20f39` error.
+- **`solarized-light`** (Light): Solarized accents with `#fdf6e3` text, `#eee8d5` neutral blocks and `#93a1a1` frame/clock.
+
+`ThemeName` is the single source for CLI choices, TOML parsing, gallery order,
+studio cycling and canonical serialization. `catppuccin-mocha`, `solarized-dark`
+and `gruvbox-dark` are aliases, not extra entries. `is_light()` supplies the badge.
 
 ### 2. Separator Skins & Automatic Font Fallback
 
@@ -93,8 +106,9 @@ Each color carries both an exact 24-bit RGB tuple and a curated xterm-256 fallba
 
 `CollectInput::from_process()` reads live system and environment metadata. The
 caller supplies shell-only state (exit code, jobs, duration). `collect` uses at
-most one scoped Git worker while the caller builds the other segments and right
-column. `CollectedPrompt` contains plain text, never ANSI or Zsh escapes.
+most one scoped Git worker while the caller probes tools and samples the clock.
+`PromptFacts::materialize` converts these results and the other inputs to
+`CollectedPrompt` with plain text, never ANSI or Zsh escapes.
 
 Repository discovery, worktree pointers, local `oh-my-zsh.hide-status`, HEAD
 and operation files are read without spawning Git. Status and optional exact
@@ -108,7 +122,7 @@ access, process creation, scheduling or reaping.
 
 - `agnost render`: renders the prompt string for the current working directory and shell state.
 - `agnost init zsh [--sync | --fast] [--theme <name>] [--separator <style>] [--transient] [--single-line]`: emits Zsh hook code.
-- `agnost preview [--separator <style>]`: renders a live visual gallery of all 4 palettes and states in raw terminal mode.
+- `agnost preview [--separator <style>]`: prints the static eight-theme gallery and skin comparison. `-i` / `--interactive` opens the studio.
 - `agnost doctor`: checks terminal environment (`TERM`, `COLORTERM`, UTF-8 locale, font glyph test strip, `DEFAULT_USER`, `CONDA_CHANGEPS1`) and measures live `render` execution time in milliseconds.
 
 ---
@@ -124,12 +138,12 @@ access, process creation, scheduling or reaping.
   2. `$AGNOST_CONFIG` (if non-empty)
   3. `$XDG_CONFIG_HOME/agnost/config.toml` (if `$XDG_CONFIG_HOME` is non-empty)
   4. `$HOME/.config/agnost/config.toml`
-  *(Missing default config file is silently ignored; an explicitly passed `--config` or `$AGNOST_CONFIG` that does not exist or fails syntax validation is reported cleanly.)*
+  *(Missing defaults are ignored. Missing explicit files are errors except for `preview -i`, which can create them. Invalid files are always errors.)*
 - **Setting Precedence**:
   `Explicit CLI flags > Environment variables (AGNOST_THEME, AGNOST_ASCII) > config.toml > Built-in defaults`.
 - **Supported Schema**:
   ```toml
-  theme = "polish-dark"          # polish-dark | nord | catppuccin | solarized
+  theme = "polish-dark"          # see Palettes for all eight names and aliases
   separator = "auto"             # auto | sharp | round | ascii
   color_mode = "auto"            # auto | truecolor | ansi256
   layout = "two-line"            # two-line | single-line
@@ -236,3 +250,37 @@ init-selected Git; excludes ZLE drawing) target a sub-2 ms median first frame:
 | 5,000 tracked files | 1.583 / 1.778 | 84.056 / 85.680 |
 
 See [release latency](README.md#release-latency) for methodology and reproduction.
+
+## Phase 3 · Stage 7 — Interactive theme studio
+
+`preview -i` and `preview --interactive` require TTY stdin and stdout. Apply
+environment and explicit CLI overrides to the typed file once. Keep this
+opening state for reset and for toggling custom colors back on.
+
+1. **Capture once.** `CollectMode::Preview` runs bounded live probes without
+   opening the snapshot cache. Capture the clock and eligible project tools
+   even if hidden at entry. Honor omitted segments, `detect` and deadlines.
+   Retain `CollectInput` and semantic `PromptFacts`, not styled Git spans.
+   Materialize with the current settings on each redraw; the workspace and
+   three fixtures share the raw four-stage renderer. No probes on input or resize.
+2. **Terminal ownership.** A `termios` guard switches to noncanonical input,
+   disables echo, signals, flow control and output processing, enters the
+   alternate screen and hides the cursor. `Drop` resets SGR, restores cursor,
+   screen and original attributes on return, error or unwind. Flush one
+   buffered frame with CRLF and bottom-anchored controls. Poll at 80 ms,
+   tracking both dimensions with `TIOCGWINSZ`; width precedence is `--cols`,
+   live columns, `$COLUMNS`, 92. Allow 25 ms for Esc continuations.
+3. **Controls.** ↑/↓ or `k/j` cycle themes, ←/→ or `h/l` and Tab cycle
+   separators. `m/t/v/b/c` toggle layout, transient, tools, base and clock.
+   `p` toggles any loaded overrides; `r` resets. `q`, Esc and Ctrl-C discard
+   changes. Enter or `s` leaves the terminal guard before saving.
+4. **Persistence.** Resolve the same destination as other commands, allowing
+   a missing file but rejecting symlinks with `O_NOFOLLOW`. Create parents
+   only on save. Serialize the complete typed config (not original comments),
+   write and sync a same-directory exclusive `0600` file, recheck the target,
+   then rename. Remove temporary files on failure. Disabling overrides before
+   saving clears `[palette]` values. Confirm only after successful publication.
+
+`cargo test --test cli preview::pty_` drives the binary through `openpty`,
+including real `TIOCSWINSZ` changes, probe counts, termios restoration, config
+round trips, cancellation and a target replaced by a symlink mid-session.

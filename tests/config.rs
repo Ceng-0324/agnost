@@ -39,11 +39,45 @@ fn cli_names_round_trip_to_the_expected_palettes() {
             0x6c71c4,
             0xdc322f,
         ),
+        (
+            "tokyo-night",
+            0x7aa2f7,
+            111,
+            0x9ece6a,
+            0xe0af68,
+            0xbb9af7,
+            0xf7768e,
+        ),
+        (
+            "gruvbox", 0x458588, 66, 0x98971a, 0xd79921, 0xb16286, 0xcc241d,
+        ),
+        (
+            "catppuccin-latte",
+            0x1e66f5,
+            27,
+            0x40a02b,
+            0xdf8e1d,
+            0x8839ef,
+            0xd20f39,
+        ),
+        (
+            "solarized-light",
+            0x268bd2,
+            32,
+            0x859900,
+            0xb58900,
+            0x6c71c4,
+            0xdc322f,
+        ),
     ];
     assert_eq!(ThemeName::value_variants().len(), cases.len());
     for (name, dir, index, clean, dirty, env, error) in cases {
         let theme = name.parse::<ThemeName>().unwrap();
         assert_eq!(theme.to_string(), name);
+        assert_eq!(
+            theme.is_light(),
+            matches!(name, "catppuccin-latte" | "solarized-light")
+        );
         let p = theme.palette();
         assert_eq!(p.dir_bg, Color::hex(dir, index));
         assert_eq!(p.git_clean_bg.rgb, Color::hex(clean, 0).rgb);

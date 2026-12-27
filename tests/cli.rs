@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+#[path = "cli/preview.rs"]
+mod preview;
 mod support;
 
 use std::{env, fs, os::unix::fs::symlink, path::Path, process::Command, time::Instant};
@@ -157,6 +159,10 @@ fn preview_is_raw_and_compares_every_theme_and_skin() {
         "nord",
         "catppuccin",
         "solarized",
+        "tokyo-night",
+        "gruvbox",
+        "catppuccin-latte",
+        "solarized-light",
         "sharp",
         "round",
         "ascii",
@@ -175,7 +181,7 @@ fn preview_is_raw_and_compares_every_theme_and_skin() {
         "✘ 127",
         "jaxson@prod",
     ] {
-        assert_eq!(out.matches(sample).count(), 4);
+        assert_eq!(out.matches(sample).count(), 8);
     }
     assert!(!output(c.args(["--cols", "8"])).contains("22:45"));
 }

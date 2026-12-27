@@ -92,11 +92,7 @@ fn valid_version(value: &str) -> bool {
         .is_some_and(|(a, b)| numeric(a) && numeric(b))
 }
 
-pub(super) fn segment(
-    input: &CollectInput,
-    opts: &RenderOptions<'_>,
-    root: Option<&Path>,
-) -> (Option<Segment>, bool) {
+pub(super) fn capture(input: &CollectInput, root: Option<&Path>) -> (Vec<String>, bool) {
     let mut dirs = Vec::new();
     // current_dir is physical; HOME may use a symlink (e.g. /var on macOS).
     let home = input.home_dir.as_deref().map(|p| {
@@ -114,7 +110,13 @@ pub(super) fn segment(
     }
     let mut labels = Vec::new();
     let mut pending = false;
-    let selectors = std::cell::LazyCell::new(|| fingerprint(&dirs).ok());
+    let selectors = std::cell::LazyCell::new(|| {
+        if input.mode == CollectMode::Preview {
+            None
+        } else {
+            fingerprint(&dirs).ok()
+        }
+    });
     let cache = std::cell::LazyCell::new(|| Directory::open(&input.cache_dir));
     let budget = std::cell::LazyCell::new(|| {
         Budget::new(Duration::from_millis(input.toolchains.timeout_ms))
@@ -183,7 +185,11 @@ pub(super) fn segment(
         };
         labels.push(format!("{} {value}", tool.label()));
     }
-    let segment = (!labels.is_empty()).then(|| {
+    (labels, pending)
+}
+
+pub(super) fn segment(labels: &[String], opts: &RenderOptions<'_>) -> Option<Segment> {
+    (!labels.is_empty()).then(|| {
         Segment::new(
             SegmentKind::Toolchain,
             opts.palette.toolchain_bg,
@@ -194,8 +200,7 @@ pub(super) fn segment(
                 " · "
             }))],
         )
-    });
-    (segment, pending)
+    })
 }
 
 #[cfg(test)]

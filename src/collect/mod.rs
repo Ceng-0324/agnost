@@ -29,6 +29,8 @@ pub enum CollectMode {
     Full,
     /// Filesystem and snapshot reads only, never launch a command.
     Fast,
+    /// One live studio pass without creating or publishing disk snapshots.
+    Preview,
 }
 
 /// A single prompt's inputs. Use `from_process` for live metadata, then supply
@@ -176,22 +178,55 @@ pub struct CollectedPrompt {
     pub last_exit_ok: bool,
 }
 
-pub fn collect(input: &CollectInput, opts: &RenderOptions<'_>) -> CollectedPrompt {
-    use SegmentKind::*;
-    let tools = input.tools_enabled();
-    let git_enabled = input.segments.contains(&Git);
-    let repo = (git_enabled || tools)
-        .then(|| git::discover(&input.cwd))
-        .flatten();
-    let git = repo.as_ref().filter(|_| git_enabled);
-    thread::scope(|scope| {
-        let read_git = || git.and_then(|repo| git::segment(input, opts, repo));
-        let worker = (git.is_some() && input.mode == CollectMode::Full)
-            .then(|| thread::Builder::new().spawn_scoped(scope, read_git).ok())
+/// Expensive and time-dependent results, independent of colors and glyphs.
+/// Reuse with the same input while changing display switches in the studio.
+pub struct PromptFacts {
+    git: Option<git::Facts>,
+    labels: Vec<String>,
+    clock: Option<String>,
+    needs_refresh: bool,
+}
+
+impl PromptFacts {
+    pub fn capture(input: &CollectInput) -> Self {
+        let tools = input.tools_enabled();
+        let git_enabled = input.segments.contains(&SegmentKind::Git);
+        let repo = (git_enabled || tools)
+            .then(|| git::discover(&input.cwd))
             .flatten();
-        let mut needs_refresh = false;
+        let git = repo.as_ref().filter(|_| git_enabled);
+        thread::scope(|scope| {
+            let read_git = || git.and_then(|repo| git::capture(input, repo));
+            let worker = (git.is_some() && input.mode != CollectMode::Fast)
+                .then(|| thread::Builder::new().spawn_scoped(scope, read_git).ok())
+                .flatten();
+            let (labels, pending) = if tools {
+                toolchain::capture(input, repo.as_ref().map(|r| r.root))
+            } else {
+                (Vec::new(), false)
+            };
+            let clock = if input.show_time {
+                input.clock.clone().or_else(local_clock)
+            } else {
+                None
+            };
+            // Fall back to the caller if thread creation failed.
+            let git = match worker {
+                Some(handle) => handle.join().expect("Git collector panicked"),
+                None => read_git(),
+            };
+            Self {
+                needs_refresh: pending || (input.mode == CollectMode::Fast && git.is_some()),
+                git,
+                labels,
+                clock,
+            }
+        })
+    }
+
+    pub fn materialize(&self, input: &CollectInput, opts: &RenderOptions<'_>) -> CollectedPrompt {
+        use SegmentKind::*;
         let mut segments = Vec::with_capacity(input.segments.len());
-        let mut git_position = None;
         for (i, kind) in input.segments.iter().enumerate() {
             if input.segments[..i].contains(kind) {
                 continue;
@@ -199,16 +234,13 @@ pub fn collect(input: &CollectInput, opts: &RenderOptions<'_>) -> CollectedPromp
             match kind {
                 Status => segments.extend(status::segment(input, opts)),
                 Env => segments.extend(env::segment(input, opts.palette)),
-                Toolchain if tools => {
-                    let (segment, pending) =
-                        toolchain::segment(input, opts, repo.as_ref().map(|r| r.root));
-                    needs_refresh |= pending;
-                    segments.extend(segment);
+                Toolchain if input.toolchains.enabled => {
+                    segments.extend(toolchain::segment(&self.labels, opts))
                 }
                 Toolchain => {}
                 Context => segments.extend(context::segment(input, opts.palette)),
                 Dir => segments.push(dir::segment(input, opts)),
-                Git => git_position = Some(segments.len()),
+                Git => segments.extend(self.git.as_ref().and_then(|git| git::segment(git, opts))),
             }
         }
         let right = RightPromptInfo {
@@ -216,30 +248,19 @@ pub fn collect(input: &CollectInput, opts: &RenderOptions<'_>) -> CollectedPromp
                 .duration_ms
                 .filter(|&ms| ms >= input.threshold_ms)
                 .map(duration),
-            clock: if input.show_time {
-                input.clock.clone().or_else(local_clock)
-            } else {
-                None
-            },
+            clock: input.show_time.then(|| self.clock.clone()).flatten(),
         };
-        // A thread resource limit shouldn't prevent displaying the prompt.
-        if let Some(index) = git_position {
-            let segment = match worker {
-                Some(handle) => handle.join().expect("Git collector panicked"),
-                None => read_git(),
-            };
-            if let Some(segment) = segment {
-                needs_refresh |= input.mode == CollectMode::Fast;
-                segments.insert(index, segment);
-            }
-        }
         CollectedPrompt {
-            needs_refresh,
+            needs_refresh: self.needs_refresh,
             segments,
             right,
             last_exit_ok: input.exit_code == 0,
         }
-    })
+    }
+}
+
+pub fn collect(input: &CollectInput, opts: &RenderOptions<'_>) -> CollectedPrompt {
+    PromptFacts::capture(input).materialize(input, opts)
 }
 
 // Repository metadata and version selectors are untrusted. Never wait for a

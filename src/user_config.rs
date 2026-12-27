@@ -5,8 +5,8 @@ mod parser;
 use std::{
     env,
     fmt::Write,
-    fs::OpenOptions,
-    io::{self, Read},
+    fs::{self, OpenOptions},
+    io::{self, Read, Write as _},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -115,21 +115,56 @@ fn env_path(key: &str) -> Option<PathBuf> {
     env::var_os(key).filter(|v| !v.is_empty()).map(Into::into)
 }
 
-fn read_file(path: &Path) -> io::Result<Vec<u8>> {
-    const LIMIT: u64 = 256 * 1024;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Required,
+    Optional,
+    Edit,
+}
+
+fn config_path(explicit: Option<&Path>) -> Option<(PathBuf, Access)> {
+    if let Some(path) = explicit
+        .map(Path::to_owned)
+        .or_else(|| env_path("AGNOST_CONFIG"))
+    {
+        return Some((path, Access::Required));
+    }
+    let base = env_path("XDG_CONFIG_HOME")
+        .or_else(|| env_path("HOME").map(|home| home.join(".config")))?;
+    Some((base.join("agnost/config.toml"), Access::Optional))
+}
+
+fn open_config(path: &Path, access: Access) -> io::Result<(fs::File, u64)> {
+    let flags = if access == Access::Edit {
+        libc::O_NOFOLLOW
+    } else {
+        0
+    };
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)?;
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY | flags)
+        .open(path)
+        .map_err(|e| {
+            if access == Access::Edit && e.raw_os_error() == Some(libc::ELOOP) {
+                io::Error::other("refusing to edit a symlinked configuration")
+            } else {
+                e
+            }
+        })?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::Error::other("config must be a regular file"));
     }
+    Ok((file, meta.len()))
+}
+
+fn read_file((file, len): (fs::File, u64)) -> io::Result<Vec<u8>> {
+    const LIMIT: u64 = 256 * 1024;
     let too_large = || io::Error::other("config exceeds 256 KiB");
-    if meta.len() > LIMIT {
+    if len > LIMIT {
         return Err(too_large());
     }
-    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    let mut bytes = Vec::with_capacity(len as usize);
     // Also bound a file that grows after fstat or reports a misleading size.
     if file.take(LIMIT + 1).read_to_end(&mut bytes)? as u64 > LIMIT {
         return Err(too_large());
@@ -146,20 +181,26 @@ impl UserConfig {
 
     /// Discover and validate the file before applying any setting overrides.
     pub fn load(explicit: Option<&Path>) -> io::Result<Self> {
-        let requested = explicit
-            .map(Path::to_owned)
-            .or_else(|| env_path("AGNOST_CONFIG"));
-        let implicit = requested.is_none();
-        let Some(path) = requested.or_else(|| {
-            env_path("XDG_CONFIG_HOME")
-                .or_else(|| env_path("HOME").map(|home| home.join(".config")))
-                .map(|base| base.join("agnost/config.toml"))
-        }) else {
+        let Some((path, access)) = config_path(explicit) else {
             return Ok(Self::default());
         };
-        let bytes = match read_file(&path) {
+        Self::read(&path, access)
+    }
+
+    /// Only the editor may start with a missing explicit file. Do not create
+    /// anything until the user confirms the save.
+    pub fn load_for_edit(explicit: Option<&Path>) -> io::Result<(Self, PathBuf)> {
+        let (path, _) = config_path(explicit)
+            .ok_or_else(|| io::Error::other("no config path; set HOME or pass --config"))?;
+        Ok((Self::read(&path, Access::Edit)?, path))
+    }
+
+    fn read(path: &Path, access: Access) -> io::Result<Self> {
+        let bytes = match open_config(path, access).and_then(read_file) {
             Ok(bytes) => bytes,
-            Err(e) if implicit && e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) if access != Access::Required && e.kind() == io::ErrorKind::NotFound => {
+                return Ok(Self::default());
+            }
             Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
         };
         let text = std::str::from_utf8(&bytes).map_err(|err| {
@@ -172,7 +213,49 @@ impl UserConfig {
                 format!("{}:{line}: invalid UTF-8", path.display()),
             )
         })?;
-        Self::parse(&path, text)
+        Self::parse(path, text)
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("invalid config path"))?;
+        fs::create_dir_all(parent)?;
+        let text = self.to_toml();
+        for n in 0..64 {
+            let temp = parent.join(format!(".agnost-{}-{n}.tmp", std::process::id()));
+            if temp == path {
+                continue;
+            }
+            let mut file = match OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&temp)
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            };
+            let result = (|| {
+                file.write_all(text.as_bytes())?;
+                file.sync_all()?;
+                // Recheck even if the file was absent at startup. rename
+                // replaces the entry itself, never a symlink's referent.
+                if let Err(e) = open_config(path, Access::Edit)
+                    && e.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(e);
+                }
+                fs::rename(&temp, path)
+            })();
+            if result.is_err() {
+                let _ = fs::remove_file(temp);
+            }
+            return result;
+        }
+        Err(io::Error::other("cannot allocate temporary config file"))
     }
 
     pub fn apply_env(&mut self) {
@@ -215,7 +298,7 @@ impl UserConfig {
         }
         let mut out = format!(
             r##"# agnost — CLI switches override environment variables and this file.
-# Themes: polish-dark, nord, catppuccin, solarized.
+# Themes: {}
 theme = "{}"
 separator = "{}"  # auto, sharp, round, ascii
 color_mode = "{}"  # auto, truecolor, ansi256
@@ -247,6 +330,11 @@ timeout_ms = {}
 # toolchain_bg = "#3b4252"
 # toolchain_fg = "#eceff4"
 "##,
+            ThemeName::value_variants()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", "),
             self.theme,
             name(&self.separator),
             name(&self.color_mode),

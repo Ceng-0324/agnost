@@ -16,6 +16,24 @@ fn parse(text: &str) -> UserConfig {
 }
 
 #[test]
+fn all_theme_names_and_aliases_serialize_canonically() {
+    for &theme in ThemeName::value_variants() {
+        let c = parse(&format!("theme = '{theme}'"));
+        assert_eq!(c.theme, theme);
+        assert_eq!(parse(&c.to_toml()), c);
+    }
+    for (alias, name) in [
+        ("catppuccin-mocha", "catppuccin"),
+        ("solarized-dark", "solarized"),
+        ("gruvbox-dark", "gruvbox"),
+    ] {
+        let c = parse(&format!("theme = '{alias}'"));
+        assert_eq!(c.theme.to_string(), name);
+        assert!(c.to_toml().contains(&format!("theme = \"{name}\"")));
+    }
+}
+
+#[test]
 fn typed_configuration_round_trips_and_supplies_collector_inputs() {
     let text = r##"# CRLF, mixed quotes, and comments between tokens
     theme = 'nord'

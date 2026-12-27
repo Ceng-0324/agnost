@@ -11,7 +11,7 @@ fn name(value: impl ValueEnum) -> String {
     value.to_possible_value().unwrap().get_name().to_owned()
 }
 
-pub fn init(prompt: &Prompt, config: Option<&Path>, sync: bool) -> io::Result<String> {
+pub fn init(prompt: &Prompt, config: Option<&Path>, fast: bool, sync: bool) -> io::Result<String> {
     let exe = env::current_exe()?;
     let executable = quote(exe.to_str().ok_or_else(|| {
         io::Error::new(
@@ -20,7 +20,7 @@ pub fn init(prompt: &Prompt, config: Option<&Path>, sync: bool) -> io::Result<St
         )
     })?);
     // Only the scheduling policy is decided at init. Render settings stay live.
-    let async_enabled = u8::from(!sync && !prompt.fast);
+    let async_enabled = u8::from(!sync && !fast);
     let mut flags = String::new();
     if let Some(path) = config {
         // Keep relative CLI paths stable across cd, without resolving symlinks.
@@ -35,8 +35,8 @@ pub fn init(prompt: &Prompt, config: Option<&Path>, sync: bool) -> io::Result<St
     }
     for (flag, value) in [
         ("theme", prompt.theme.map(name)),
-        ("separator", prompt.terminal.separator.map(name)),
-        ("color-mode", prompt.terminal.color_mode.map(name)),
+        ("separator", prompt.separator.map(name)),
+        ("color-mode", prompt.color_mode.map(name)),
         ("threshold-ms", prompt.threshold_ms.map(|n| n.to_string())),
         (
             "git-timeout-ms",
@@ -48,9 +48,9 @@ pub fn init(prompt: &Prompt, config: Option<&Path>, sync: bool) -> io::Result<St
         }
     }
     for (enabled, flag) in [
-        (prompt.fast, " --fast"),
-        (prompt.terminal.toolchains, " --toolchains"),
-        (prompt.terminal.no_toolchains, " --no-toolchains"),
+        (fast, " --fast"),
+        (prompt.toolchains, " --toolchains"),
+        (prompt.no_toolchains, " --no-toolchains"),
         (prompt.transient, " --transient"),
         (prompt.single_line, " --single-line"),
         (prompt.no_conda_base, " --no-conda-base"),
