@@ -141,7 +141,7 @@ fn fish_quotes_paths_and_consumes_preexec_duration_once() {
         "--on-event fish_preexec",
         "function fish_prompt\n    set -l exit_code $status",
         "set -e -g _AGNOST_PENDING",
-        "--duration-ms \"$CMD_DURATION\"",
+        "--duration-ms \"$raw_duration\"",
         "count (jobs -p)",
         "render --shell fish",
         "--fast --toolchains --no-time",

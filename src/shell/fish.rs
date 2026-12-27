@@ -29,16 +29,19 @@ end
 
 function fish_prompt
     set -l exit_code $status
+    set -l raw_duration "$CMD_DURATION"
     set -l duration
     if set -q _AGNOST_PENDING
         set -e -g _AGNOST_PENDING
-        if test -n "$CMD_DURATION"
-            set duration --duration-ms "$CMD_DURATION"
+        if string match -qr '^[0-9]+$' -- "$raw_duration"
+            set duration --duration-ms "$raw_duration"
         end
     end
     set -l jobs (count (jobs -p))
     set -l cols 80
-    test -n "$COLUMNS"; and set cols "$COLUMNS"
+    if string match -qr '^[1-9][0-9]*$' -- "$COLUMNS"
+        set cols "$COLUMNS"
+    end
     command {executable} render --shell fish{flags} \
         --exit-code $exit_code --jobs $jobs --cols "$cols" $duration
     or printf '> '
