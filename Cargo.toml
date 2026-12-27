@@ -5,4 +5,5 @@ edition = "2024"
 
 [dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+libc = "0.2"
 unicode-width = "0.2"

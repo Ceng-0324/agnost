@@ -19,14 +19,14 @@ src/
 ├── config.rs        # ThemeName, SeparatorStyle, ColorMode, RenderOptions
 ├── style.rs         # Color (Rgb + ansi256 pair), shell-aware ANSI formatter (zsh %{...%} vs raw)
 ├── theme.rs         # Built-in palettes (polish-dark, nord, catppuccin, solarized) & separator glyphs
-├── segment.rs       # Declarative Segment IR (Segment, SegmentKind, Priority, short_text)
+├── segment.rs       # Declarative Segment IR (Segment, SegmentKind, Priority, short_spans)
 ├── render.rs        # Segment chain transitions, unicode-width CJK measurement, responsive two-line layout
 ├── collect/
 │   ├── mod.rs       # Parallel collector orchestrator (std::thread::scope)
 │   ├── status.rs    # Exit code, root UID, background job count
 │   ├── env.rs       # Conda (CONDA_DEFAULT_ENV incl. base) & Python VIRTUAL_ENV
 │   ├── context.rs   # user@host (SSH / root / DEFAULT_USER mismatch)
-│   ├── dir.rs       # Full ~-relative path + smart truncated path (…/a/b/c)
+│   ├── dir.rs       # ~-relative path, deep paths …/a/b/c, compact …/c
 │   └── git.rs       # Direct .git/HEAD & state file reader + bounded-timeout porcelain=v2 parser
 └── shell/
     ├── mod.rs
@@ -80,10 +80,25 @@ Each color carries both an exact 24-bit RGB tuple and a curated xterm-256 fallba
   - Computed via `unicode_width::UnicodeWidthStr::width` on the unescaped plain text (accurate to 2 columns per CJK character).
 - **Responsive Folding**:
   - Available columns on Line 1 = `cols.saturating_sub(1)` (1-column right margin matching Zsh `ZLE_RPROMPT_INDENT`).
-  - Step 1: Full segment text + full right info (`duration │ HH:MM`).
-  - Step 2 (if overflow): Switch segments with `short_text` (`Dir` > 4 components -> `…/last/3`, `Git` branch > 24 chars -> truncated with `…`) to compact mode.
+  - Step 1: Primary segment text + full right info (`duration │ HH:MM`). Directory paths deeper than 4 components (including `~` or `/`) already show the last 3 after `…/`.
+  - Step 2 (if overflow): Switch segments with `short_spans` to compact mode. Paths with > 2 components become `…/last`; Git branch/tag names over 20 characters keep the first 16 plus the skin's ellipsis, marks and operation.
   - Step 3 (if still overflow): Drop wall-clock time, keep slow-command duration if present.
-  - Step 4 (if still overflow): Omit right-hand info completely so Line 1 never wraps.
+  - Step 4 (if still overflow): Omit right-hand info, then remove oversized and low-priority blocks as necessary.
+
+### Stage 2 collection boundary (Unix)
+
+`CollectInput::from_process()` reads live system and environment metadata. The
+caller supplies shell-only state (exit code, jobs, duration). `collect` uses at
+most one scoped Git worker while the caller builds the other segments and right
+column. `CollectedPrompt` contains plain text, never ANSI or Zsh escapes.
+
+Repository discovery, worktree pointers, local `oh-my-zsh.hide-status`, HEAD
+and operation files are read without spawning Git. Status and optional exact
+tag lookup share one `git_timeout` (150 ms by default). The worker drains the
+pipe with `poll`, kills the private process group on timeout and reaps its
+child. Failed status discards partial marks; failed tag lookup preserves
+completed status. This is a subprocess budget, not a hard limit on filesystem
+access, process creation, scheduling or reaping.
 
 ### 4. CLI Commands (`src/main.rs`)
 
