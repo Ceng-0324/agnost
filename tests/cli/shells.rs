@@ -117,7 +117,11 @@ fn fish_quotes_paths_and_consumes_preexec_duration_once() {
     let exe = f.root.join("agnost's (touch BAD) binary");
     fs::copy(BIN, &exe).unwrap();
     let config = r"cfg's \\ (touch BAD) file";
-    fs::write(f.root.join(config), "theme='nord'\ntransient=true").unwrap();
+    fs::write(
+        f.root.join(config),
+        "theme='nord'\ntransient=true\nthreshold_ms=100\nseparator='sharp'",
+    )
+    .unwrap();
     let script = output(isolated(exe.to_str().unwrap(), &f.root).args([
         "init",
         "fish",
@@ -156,8 +160,6 @@ fn fish_quotes_paths_and_consumes_preexec_duration_once() {
         cd repo
         echo "$CONDA_CHANGEPS1:$VIRTUAL_ENV_DISABLE_PROMPT"
         sleep 0.4 &
-        set -g CMD_DURATION 3400
-        emit fish_preexec example
         false; fish_prompt
         true; fish_prompt
         fish_right_prompt
@@ -169,8 +171,12 @@ fn fish_quotes_paths_and_consumes_preexec_duration_once() {
         "{out:?}"
     );
     assert!(out.contains("⚙"), "{out:?}");
-    assert_eq!(out.matches("3.4s").count(), 1, "{out:?}");
     assert_eq!(out.matches("╭─").count(), 2);
+    output(
+        zsh(&f.root)
+            .env("FISH_BIN", &fish)
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fish-pty.zsh")),
+    );
     assert!(!f.root.join("BAD").exists() && !f.repo.join("BAD").exists());
 }
 

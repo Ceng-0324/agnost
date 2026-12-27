@@ -37,8 +37,10 @@ function fish_prompt
         end
     end
     set -l jobs (count (jobs -p))
+    set -l cols 80
+    test -n "$COLUMNS"; and set cols "$COLUMNS"
     command {executable} render --shell fish{flags} \
-        --exit-code $exit_code --jobs $jobs --cols $COLUMNS $duration
+        --exit-code $exit_code --jobs $jobs --cols "$cols" $duration
     or printf '> '
 end
 

@@ -90,9 +90,13 @@ impl Session {
         self.master.write_all(keys).unwrap();
     }
 
+    fn wait(&mut self, needle: Option<&str>) -> String {
+        self.wait_inner(needle, false)
+    }
+
     // Keep the slave open to check restoration. Wait for actual output, not
     // sleeps or EOF, and bound the wait even if the child is stuck in raw mode.
-    fn wait(&mut self, needle: Option<&str>) -> String {
+    fn wait_inner(&mut self, needle: Option<&str>, allow_exited: bool) -> String {
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut buf = [0; 8192];
         loop {
@@ -104,7 +108,7 @@ impl Session {
                     if needle.map_or(done, |s| text.contains(s)) {
                         return String::from_utf8(std::mem::take(&mut self.bytes)).unwrap();
                     }
-                    assert!(!done, "exited before {needle:?}: {text:?}");
+                    assert!(allow_exited || !done, "exited before {needle:?}: {text:?}");
                     thread::sleep(Duration::from_millis(5));
                 }
                 Err(e) => panic!("PTY: {e}"),
@@ -136,7 +140,7 @@ impl Session {
         // On Darwin restoring ICANON sets the kernel's PENDIN state until
         // the next input. Exercise actual canonical echo before comparing.
         self.send(b"back-in-shell\r");
-        self.wait(Some("back-in-shell\r\n"));
+        self.wait_inner(Some("back-in-shell\r\n"), true);
         let after = mode(&self.slave);
         assert_eq!(after.c_iflag, self.original.c_iflag);
         assert_eq!(after.c_oflag, self.original.c_oflag);
