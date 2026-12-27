@@ -1,5 +1,5 @@
 export TERM=dumb
-source "${0:h}/pty-driver.zsh" "$FISH_BIN" -N -i -C 'set -g fish_greeting; source init.fish; source init.fish; cd repo; echo FISH_READY'
+source "${0:h}/pty-driver.zsh" "$FISH_BIN" -N -i -C "set -g fish_greeting; source init.fish; source init.fish; cd repo; printf 'FISH_%s\n' READY"
 
 screen=''
 until_visible 'FISH_READY'
@@ -8,7 +8,7 @@ until_visible $'❯\e[0m '
 [[ $screen != *'✘'* && $screen != *'m'<->'.'<->'s'* ]] || fail 'initial fish prompt'
 
 screen=''
-zpty -w session 'begin; echo FISH_SLOW; command sleep 0.25; false; end'
+zpty -w session "begin; command sleep 0.25; printf 'FISH_%s\n' SLOW; false; end"
 until_visible 'FISH_SLOW'
 screen=${screen#*FISH_SLOW}
 until_visible $'❯\e[0m '
