@@ -328,3 +328,21 @@ launcher. Only explicit overrides are forwarded to `render`. Do not forward
 `cargo test --test cli shells::` uses a shared bounded `zsh/zpty` driver for
 interactive Bash and actual ZLE Tab presses. It also invokes Bash completion
 directly and runs Fish prompts and `complete -C` when Fish is installed.
+
+## Phase 3 · Stage 9 — Portability and releases
+
+CI runs formatting, Clippy with warnings denied, the locked functional suite
+and a release build on native Linux x86-64, Linux ARM64 and macOS ARM64.
+The two latency benchmarks remain opt-in. PTY tests use a UTF-8 locale and
+inspect `/proc/self/fd` or `/dev/fd` in the shell that owns the descriptors.
+The async tests hold Git until the driver observes the foreground frame and
+performs the edit or directory change; they do not benchmark runner speed.
+
+Only tag a revision after all CI jobs pass. The release workflow rejects
+`v*` tags that do not match the Cargo package version before starting builds.
+Build both Darwin architectures on macOS and both GNU/Linux architectures
+on Ubuntu 22.04 (cross-link ARM64 against the Jammy sysroot). Generate
+completions on the host, verify each binary's architecture, inspect the
+extracted archives and smoke-test native binaries. Only the publish job
+can write repository contents; it requires all four archives and verifies
+`SHA256SUMS` before creating the release.

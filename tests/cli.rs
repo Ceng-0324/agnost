@@ -7,7 +7,7 @@ mod shells;
 mod support;
 
 use std::{env, fs, os::unix::fs::symlink, path::Path, process::Command, time::Instant};
-use support::{Fixture, git};
+use support::{Fixture, UTF8_LOCALE, git};
 
 const BIN: &str = env!("CARGO_BIN_EXE_agnost");
 
@@ -24,14 +24,8 @@ fn isolated(program: &str, cwd: &Path) -> Command {
         .env("USER", "tester")
         .env("DEFAULT_USER", "tester")
         .env("TERM", "xterm-256color")
-        .env(
-            "LANG",
-            if cfg!(target_os = "macos") {
-                "en_US.UTF-8"
-            } else {
-                "C.UTF-8"
-            },
-        )
+        .env("LANG", UTF8_LOCALE)
+        .env("LC_ALL", UTF8_LOCALE)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1");
     c
@@ -49,7 +43,11 @@ fn output(c: &mut Command) -> String {
 
 fn zsh(dir: &Path) -> Command {
     let mut c = isolated("zsh", dir);
-    c.arg("-f").env("AGNOST", BIN);
+    let fd_dir = ["/proc/self/fd", "/dev/fd"]
+        .into_iter()
+        .find(|dir| Path::new(dir).is_dir())
+        .expect("Zsh FD checks require /proc/self/fd or /dev/fd");
+    c.arg("-f").env("AGNOST", BIN).env("FD_DIR", fd_dir);
     c
 }
 
@@ -378,7 +376,10 @@ fn async_pty(case: &str) {
     let slow_git = f.script(
         r#"
         echo started >> "$HOME/git-calls"
-        if [ "$CASE" != leaks ]; then sleep 0.25; fi
+        case "$CASE" in
+            typing|race|duration)
+                while [ ! -f "$HOME/release-git" ]; do sleep 0.01; done ;;
+        esac
         exec git "$@"
         "#,
     );
@@ -424,7 +425,8 @@ exec "$AGNOST" "$@"
           [[ -n $_AGNOST_ASYNC_FD ]] || print -r -- "$_AGNOST_GEN" >> "$HOME/done"
         }
         _audit() {
-          local -a fds=( /dev/fd/*(N) )
+          local -a fds=( "$FD_DIR"/*(N) )
+          (( $#fds > 0 )) || exit 1
           print -r -- "$#fds:$_AGNOST_LINE_FINISHED:$_AGNOST_ASYNC_FD" >> "$HOME/audit"
         }
         add-zsh-hook preexec _audit
@@ -509,9 +511,10 @@ fn zsh_callback_handles_split_utf8_invalid_frames_stale_state_and_reinit() {
         _AGNOST_LINE_FINISHED=0
         attach "$frame"
         exec {other}<payload
+        [[ -e $FD_DIR/$other && -e $FD_DIR/$_AGNOST_ASYNC_FD ]] || exit 4
         zle -F $other _agnost_async_cb
         _agnost_async_cb $other
-        [[ -n $_AGNOST_ASYNC_FD && ! -e /dev/fd/$other ]] || exit 4
+        [[ -n $_AGNOST_ASYNC_FD && ! -e $FD_DIR/$other ]] || exit 4
         drain
         [[ $_AGNOST_PROMPT == "${frame#*$'\n'}" && -z $_AGNOST_TRANSIENT ]] || exit 5
         attach "$frame"
@@ -520,7 +523,7 @@ fn zsh_callback_handles_split_utf8_invalid_frames_stale_state_and_reinit() {
         _agnost_async_cb $old
         [[ -n $_AGNOST_ASYNC_BUF ]] || exit 6
         eval "$init"
-        [[ -z $_AGNOST_ASYNC_BUF && -z $_AGNOST_ASYNC_FD && ! -e /dev/fd/$old &&
+        [[ -z $_AGNOST_ASYNC_BUF && -z $_AGNOST_ASYNC_FD && ! -e $FD_DIR/$old &&
            -z $(zle -FL) && $_AGNOST_GEN == $before ]] || exit 7
     "#,
     ]));

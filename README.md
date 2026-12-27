@@ -8,11 +8,57 @@ hiding the clock or dropping segments.
 
 ## Install and try it
 
-From this checkout on Unix, with a Rust toolchain supporting edition 2024:
+### Prebuilt binaries
+
+Download the archive for your machine and `SHA256SUMS` from the **same**
+[GitHub Release](https://github.com/Ceng-0324/agnost/releases).
+
+| Platform | Target |
+| --- | --- |
+| macOS, Apple silicon | `aarch64-apple-darwin` |
+| macOS, Intel | `x86_64-apple-darwin` |
+| Linux, x86-64 (glibc 2.35+) | `x86_64-unknown-linux-gnu` |
+| Linux, ARM64 (glibc 2.35+) | `aarch64-unknown-linux-gnu` |
+
+In the download directory, set `tag` and `target` to match your files. This
+checks just the selected archive before extracting it:
 
 ```sh
+(
+  set -e
+  tag=v0.1.0
+  target=x86_64-unknown-linux-gnu
+  name="agnost-$tag-$target"
+  checksum=$(awk -v file="$name.tar.gz" '$2 == file {print $1}' SHA256SUMS)
+  if [ "$(uname -s)" = Darwin ]; then
+    printf '%s  %s\n' "$checksum" "$name.tar.gz" | shasum -a 256 -c -
+  else
+    printf '%s  %s\n' "$checksum" "$name.tar.gz" | sha256sum -c -
+  fi
+  tar -xzf "$name.tar.gz"
+  mkdir -p "$HOME/.local/bin"
+  install -m 755 "$name/agnost" "$HOME/.local/bin/agnost"
+)
+```
+
+Add `~/.local/bin` to `PATH`. The archive also includes the license, changelog,
+README and standalone scripts in `completions/`.
+
+### From source
+
+With a Rust toolchain supporting edition 2024, install from a release tag or
+from this checkout and put `~/.cargo/bin` on `PATH`:
+
+```sh
+cargo install --locked --git https://github.com/Ceng-0324/agnost --tag v0.1.0 agnost
+# Or from the repository root:
 cargo install --locked --path .
-# Ensure ~/.cargo/bin is on PATH.
+```
+
+### Try it
+
+```sh
+agnost --version
 agnost preview
 agnost preview -i
 agnost doctor
@@ -334,13 +380,13 @@ shell configuration. No remote service is needed.
 
 ```sh
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 # Bash PTY, injection, Fish and live completions:
 cargo test --test cli shells::
 # Just the interactive studio's real PTY tests:
 cargo test --test cli preview::pty_
-cargo build --release
+cargo build --release --locked
 # Process-inclusive table above:
 cargo test --release --test cli end_to_end_latency -- --ignored --nocapture
 # Library only, including a deliberately hanging Git:
@@ -349,3 +395,7 @@ cargo test --release --test collect latency -- --ignored --nocapture
 
 See [architecture](ARCHITECTURE.md), the [library example](src/lib.rs), and
 the [legacy pure-Zsh theme](legacy/agnoster-polish.zsh-theme).
+
+## License
+
+[MIT](LICENSE) · [Changelog](CHANGELOG.md)

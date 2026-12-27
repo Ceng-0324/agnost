@@ -36,18 +36,28 @@ reaped() {
   done
 }
 
+# Hold Git until the foreground frame and the action under test have happened.
+# If the foreground accidentally waits for Git, the probe will time out.
+git_started() {
+  local -F deadline=$(( EPOCHREALTIME + 6 ))
+  while [[ ! -e git-calls ]]; do
+    (( EPOCHREALTIME < deadline )) || fail 'Git never started'
+    sleep 0.01
+  done
+}
+
 case ${CASE:-} in
   typing)
-    zpty -w session 'cd repo; print -r -- $EPOCHREALTIME > ../start'
+    zpty -w session 'cd repo'
     frame
-    elapsed=$(( EPOCHREALTIME - $(<start) ))
     [[ $screen == *' main'* && $screen != *±* ]] || fail 'missing cold HEAD'
-    (( elapsed < 0.20 )) || fail "blocked first frame: $elapsed"
+    git_started
     # Leave the cursor BEFORE the final d, then insert a letter after repaint.
-    zpty -wn session $'print -r -- typd\002'
     screen=''
+    zpty -wn session $'print -r -- typd\002'
+    until_visible 'typd'
+    : > release-git
     until_visible 'main ±'
-    (( EPOCHREALTIME - $(<start) >= 0.24 )) || fail 'Git was not deferred'
     zpty -wn session $'e\005 > ../executed\r'
     frame
     [[ -f executed && $(<executed) == typed ]] || fail 'editing buffer or cursor changed'
@@ -60,14 +70,11 @@ case ${CASE:-} in
     zpty -w session 'cd repo'
     frame
     [[ $screen == *' main'* && $screen != *±* ]] || fail 'not cold'
-    deadline=$(( EPOCHREALTIME + 3 ))
-    while [[ ! -e git-calls ]]; do
-      (( EPOCHREALTIME < deadline )) || fail 'Git never started'
-      sleep 0.01
-    done
+    git_started
     zpty -w session 'cd ..'
     frame
     [[ $screen == *'m~ '* && $screen != *main* ]] || fail 'wrong directory'
+    : > release-git
     reaped
     [[ ! -e done && $(<audit) != *':0:'* ]] || fail 'callback survived line-finish'
     ! zselect -t 10 -r $fd || fail 'late repaint'
@@ -75,11 +82,13 @@ case ${CASE:-} in
   duration)
     zpty -w session 'cd repo; (sleep 0.1; exit 42)'
     frame
-    [[ $screen == *'✘ 42'*'main'*'0.1s'*$err* && $screen != *±* ]] || fail 'Fast state'
+    [[ $screen == *'✘ 42'*'main'*'m'<->'.'<->'s'*$err* && $screen != *±* ]] || fail 'Fast state'
+    git_started
+    : > release-git
     screen=''
     until_visible 'main ±'
-    until_visible '0.1s'
-    [[ $screen == *'✘ 42'*'main ±'*'0.1s'* ]] || fail 'Full state'
+    until_visible "$err"
+    [[ $screen == *'✘ 42'*'main ±'*'m'<->'.'<->'s'* ]] || fail 'Full state'
     completed 2
     calls=( "${(@f)$(<calls)}" )
     [[ $#calls == 3 && ${calls[2]#* } == "${calls[3]#* } --fast --with-refresh-hint" ]] ||

@@ -2,6 +2,12 @@
 name = "agnost"
 version = "0.1.0"
 edition = "2024"
+description = "A responsive, themeable shell prompt for Zsh, Bash and Fish with Git status and project toolchains"
+license = "MIT"
+repository = "https://github.com/Ceng-0324/agnost"
+readme = "README.md"
+keywords = ["prompt", "shell", "zsh", "bash", "fish"]
+categories = ["command-line-utilities"]
 
 [dependencies]
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }

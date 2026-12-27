@@ -6,6 +6,12 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+pub const UTF8_LOCALE: &str = if cfg!(target_os = "macos") {
+    "en_US.UTF-8"
+} else {
+    "C.UTF-8"
+};
+
 pub struct Fixture {
     pub root: PathBuf,
     pub repo: PathBuf,
@@ -64,6 +70,8 @@ impl Drop for Fixture {
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .current_dir(dir)
+        .env("LANG", UTF8_LOCALE)
+        .env("LC_ALL", UTF8_LOCALE)
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .args([
@@ -71,6 +79,10 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
             "user.name=Test",
             "-c",
             "user.email=test@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
             "-c",
             "core.hooksPath=/dev/null",
         ])

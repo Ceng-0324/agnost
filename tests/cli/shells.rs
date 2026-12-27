@@ -37,7 +37,7 @@ fn bash_pty_readline_injection_hooks_timer_jobs_and_reload() {
     git(&f.repo, &["branch", "-m", branch]);
     let cwd = f.repo.join(dir);
     fs::create_dir(&cwd).unwrap();
-    fs::write(f.root.join("bashrc"), r#"
+    fs::write(f.root.join("test bashrc"), r#"
         # zpty starts with echo off, which also disables Readline editing.
         stty echo cols 300 rows 30
         shopt -u promptvars

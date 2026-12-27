@@ -1,5 +1,6 @@
 zmodload zsh/zpty && zmodload zsh/zselect && zmodload zsh/datetime || exit 1
-zpty -b session "$@" || exit 1
+# zpty joins its arguments and evaluates them as shell source.
+zpty -b session "${(@q)@}" || exit 1
 integer fd=$REPLY
 trap 'zpty -d session' EXIT
 

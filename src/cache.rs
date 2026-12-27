@@ -72,14 +72,18 @@ impl Directory {
     }
 
     fn file(&self, name: &CStr, flags: i32) -> Option<File> {
-        // SAFETY: live directory fd, generated single-component C string. Pass
-        // mode as promoted int (mode_t is u16 on Darwin). On success we own fd.
+        // C variadics keep Linux's unsigned mode_t but promote Darwin's u16 to int.
+        #[cfg(target_os = "linux")]
+        let mode: libc::mode_t = 0o600;
+        #[cfg(not(target_os = "linux"))]
+        let mode: libc::c_int = 0o600;
+        // SAFETY: live directory fd, generated single-component C string.
         let fd = unsafe {
             libc::openat(
                 self.0.as_raw_fd(),
                 name.as_ptr(),
                 flags | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY,
-                0o600 as libc::c_int,
+                mode,
             )
         };
         // SAFETY: openat returned a new descriptor if nonnegative.

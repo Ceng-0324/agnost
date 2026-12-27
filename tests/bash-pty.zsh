@@ -1,4 +1,4 @@
-source "${0:h}/pty-driver.zsh" "$BASH_BIN" --noprofile --rcfile "$HOME/bashrc" -i
+source "${0:h}/pty-driver.zsh" "$BASH_BIN" --noprofile --rcfile "$HOME/test bashrc" -i
 
 frame() {
   screen=''
