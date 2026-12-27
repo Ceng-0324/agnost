@@ -7,13 +7,21 @@ mod status;
 
 use std::{io, path::PathBuf, thread, time::Duration};
 
-use crate::{config::RenderOptions, render::RightPromptInfo, segment::Segment};
+use crate::{
+    config::RenderOptions,
+    render::RightPromptInfo,
+    segment::{Segment, SegmentKind},
+    user_config::{DirConfig, ToolchainConfig, UserConfig},
+};
 
 /// A single prompt's inputs. Use `from_process` for live metadata, then supply
 /// the shell's exit code, job count and command duration. For fixtures, use
 /// `Default` with an absolute `cwd` and an explicit clock or `show_time = false`.
 #[derive(Debug, Clone)]
 pub struct CollectInput {
+    pub segments: Vec<SegmentKind>,
+    pub dir: DirConfig,
+    pub toolchains: ToolchainConfig,
     pub cwd: PathBuf,
     pub home_dir: Option<PathBuf>,
     pub exit_code: i32,
@@ -38,7 +46,16 @@ pub struct CollectInput {
 
 impl Default for CollectInput {
     fn default() -> Self {
+        Self::with_config(UserConfig::default())
+    }
+}
+
+impl CollectInput {
+    pub fn with_config(config: UserConfig) -> Self {
         Self {
+            segments: config.segments,
+            dir: config.dir,
+            toolchains: config.toolchains,
             cwd: "/".into(),
             home_dir: None,
             exit_code: 0,
@@ -50,54 +67,74 @@ impl Default for CollectInput {
             is_ssh: false,
             conda_default_env: None,
             virtual_env: None,
-            show_conda_base: true,
+            show_conda_base: config.show_conda_base,
             duration_ms: None,
-            threshold_ms: 2000,
-            show_time: true,
+            threshold_ms: config.threshold_ms,
+            show_time: config.show_time,
             clock: None,
             git_program: "git".into(),
-            git_timeout: Duration::from_millis(150),
+            git_timeout: Duration::from_millis(config.git_timeout_ms),
             disable_untracked_files_dirty: false,
         }
     }
-}
 
-impl CollectInput {
     pub fn from_process() -> io::Result<Self> {
-        // SAFETY: geteuid takes no pointers and has no preconditions.
-        let uid = unsafe { libc::geteuid() };
-        Ok(Self {
-            cwd: std::env::current_dir()?,
-            home_dir: std::env::var_os("HOME")
-                .filter(|s| !s.is_empty())
-                .map(Into::into),
-            git_program: std::env::var_os("AGNOST_GIT_BIN")
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "git".into())
-                .into(),
-            is_root: uid == 0,
-            hostname: context::hostname(),
-            ..Self::from_vars(
-                |name| std::env::var(name).ok(),
-                || context::username(uid).unwrap_or_else(|| uid.to_string()),
-            )
-        })
+        Self::from_process_with(UserConfig::default())
     }
 
-    fn from_vars(get: impl Fn(&str) -> Option<String>, fallback: impl FnOnce() -> String) -> Self {
+    pub fn from_process_with(config: UserConfig) -> io::Result<Self> {
+        // SAFETY: geteuid takes no pointers and has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        let mut input = Self::with_config(config);
+        if input.segments.contains(&SegmentKind::Dir)
+            || input.segments.contains(&SegmentKind::Git)
+            || (input.toolchains.enabled && input.segments.contains(&SegmentKind::Toolchain))
+        {
+            input.cwd = std::env::current_dir()?;
+        }
+        if input.segments.contains(&SegmentKind::Dir) {
+            input.home_dir = std::env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .map(Into::into);
+        }
+        if input.segments.contains(&SegmentKind::Git) {
+            input.git_program = std::env::var_os("AGNOST_GIT_BIN")
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "git".into())
+                .into();
+        }
+        input.is_root = uid == 0;
+        if input.segments.contains(&SegmentKind::Context) {
+            input.hostname = context::hostname();
+        }
+        input.read_vars(
+            |name| std::env::var(name).ok(),
+            || context::username(uid).unwrap_or_else(|| uid.to_string()),
+        );
+        Ok(input)
+    }
+
+    fn read_vars(
+        &mut self,
+        get: impl Fn(&str) -> Option<String>,
+        fallback: impl FnOnce() -> String,
+    ) {
         let var = |name: &str| get(name).filter(|s| !s.is_empty());
-        Self {
-            user: ["USER", "LOGNAME", "USERNAME"]
+        if self.segments.contains(&SegmentKind::Context) {
+            self.user = ["USER", "LOGNAME", "USERNAME"]
                 .into_iter()
                 .find_map(var)
-                .unwrap_or_else(fallback),
-            default_user: var("DEFAULT_USER"),
-            is_ssh: var("SSH_CLIENT").is_some() || var("SSH_TTY").is_some(),
-            conda_default_env: var("CONDA_DEFAULT_ENV"),
-            virtual_env: var("VIRTUAL_ENV"),
-            disable_untracked_files_dirty: var("DISABLE_UNTRACKED_FILES_DIRTY").as_deref()
-                == Some("true"),
-            ..Self::default()
+                .unwrap_or_else(fallback);
+            self.default_user = var("DEFAULT_USER");
+            self.is_ssh = var("SSH_CLIENT").is_some() || var("SSH_TTY").is_some();
+        }
+        if self.segments.contains(&SegmentKind::Env) {
+            self.conda_default_env = var("CONDA_DEFAULT_ENV");
+            self.virtual_env = var("VIRTUAL_ENV");
+        }
+        if self.segments.contains(&SegmentKind::Git) {
+            self.disable_untracked_files_dirty =
+                var("DISABLE_UNTRACKED_FILES_DIRTY").as_deref() == Some("true");
         }
     }
 }
@@ -110,13 +147,27 @@ pub struct CollectedPrompt {
 }
 
 pub fn collect(input: &CollectInput, opts: &RenderOptions<'_>) -> CollectedPrompt {
+    use SegmentKind::*;
     thread::scope(|scope| {
-        let worker = thread::Builder::new().spawn_scoped(scope, || git::segment(input, opts));
-        let mut segments = Vec::with_capacity(5);
-        segments.extend(status::segment(input, opts));
-        segments.extend(env::segment(input, opts.palette));
-        segments.extend(context::segment(input, opts.palette));
-        segments.push(dir::segment(input, opts));
+        let worker = input
+            .segments
+            .contains(&Git)
+            .then(|| thread::Builder::new().spawn_scoped(scope, || git::segment(input, opts)));
+        let mut segments = Vec::with_capacity(input.segments.len());
+        let mut git_position = None;
+        for (i, kind) in input.segments.iter().enumerate() {
+            if input.segments[..i].contains(kind) {
+                continue;
+            }
+            match kind {
+                Status => segments.extend(status::segment(input, opts)),
+                Env => segments.extend(env::segment(input, opts.palette)),
+                Toolchain => {} // Stage 5: opt-in cached project versions.
+                Context => segments.extend(context::segment(input, opts.palette)),
+                Dir => segments.push(dir::segment(input, opts)),
+                Git => git_position = Some(segments.len()),
+            }
+        }
         let right = RightPromptInfo {
             duration: input
                 .duration_ms
@@ -129,10 +180,15 @@ pub fn collect(input: &CollectInput, opts: &RenderOptions<'_>) -> CollectedPromp
             },
         };
         // A thread resource limit shouldn't prevent displaying the prompt.
-        segments.extend(match worker {
-            Ok(handle) => handle.join().expect("Git collector panicked"),
-            Err(_) => git::segment(input, opts),
-        });
+        if let (Some(worker), Some(index)) = (worker, git_position) {
+            let git = match worker {
+                Ok(handle) => handle.join().expect("Git collector panicked"),
+                Err(_) => git::segment(input, opts),
+            };
+            if let Some(segment) = git {
+                segments.insert(index, segment);
+            }
+        }
         CollectedPrompt {
             segments,
             right,
@@ -184,7 +240,8 @@ mod tests {
     fn snapshot_skips_empty_variables_and_only_falls_back_when_needed() {
         let vars = [("USER", "a"), ("LOGNAME", "b"), ("USERNAME", "c")];
         for (skip, name) in ["a", "b", "c", "passwd"].into_iter().enumerate() {
-            let input = CollectInput::from_vars(
+            let mut input = CollectInput::default();
+            input.read_vars(
                 |key| {
                     vars[skip..]
                         .iter()
@@ -198,7 +255,8 @@ mod tests {
             assert!(!input.disable_untracked_files_dirty);
         }
         for ssh in ["SSH_CLIENT", "SSH_TTY"] {
-            let input = CollectInput::from_vars(
+            let mut input = CollectInput::default();
+            input.read_vars(
                 |key| {
                     Some(
                         match key {

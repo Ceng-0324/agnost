@@ -1,7 +1,5 @@
-use std::{env, io};
-
-use agnost::{config::ShellTarget, render::render_transient};
 use clap::ValueEnum;
+use std::{env, fmt::Write, io, path::Path};
 
 use crate::Prompt;
 
@@ -13,7 +11,7 @@ fn name(value: impl ValueEnum) -> String {
     value.to_possible_value().unwrap().get_name().to_owned()
 }
 
-pub fn init(prompt: &Prompt) -> io::Result<String> {
+pub fn init(prompt: &Prompt, config: Option<&Path>) -> io::Result<String> {
     let exe = env::current_exe()?;
     let executable = quote(exe.to_str().ok_or_else(|| {
         io::Error::new(
@@ -21,16 +19,35 @@ pub fn init(prompt: &Prompt) -> io::Result<String> {
             "agnost's path must be UTF-8 for Zsh integration",
         )
     })?);
-    // Only clap-enumerated names, integers and fixed switches enter shell source.
-    let mut flags = format!(
-        "--theme {} --separator {} --color-mode {} --threshold-ms {} --git-timeout-ms {}",
-        prompt.theme,
-        name(prompt.terminal.separator),
-        name(prompt.terminal.color_mode),
-        prompt.threshold_ms,
-        prompt.git_timeout_ms,
-    );
+    // Do not freeze environment or file settings into the generated hook.
+    let mut flags = String::new();
+    if let Some(path) = config {
+        // Keep relative CLI paths stable across cd, without resolving symlinks.
+        let path = std::path::absolute(path)?;
+        let path = path.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "config path must be UTF-8 for Zsh integration",
+            )
+        })?;
+        write!(flags, " --config {}", quote(path)).unwrap();
+    }
+    for (flag, value) in [
+        ("theme", prompt.theme.map(name)),
+        ("separator", prompt.terminal.separator.map(name)),
+        ("color-mode", prompt.terminal.color_mode.map(name)),
+        ("threshold-ms", prompt.threshold_ms.map(|n| n.to_string())),
+        (
+            "git-timeout-ms",
+            prompt.git_timeout_ms.map(|n| n.to_string()),
+        ),
+    ] {
+        if let Some(value) = value {
+            write!(flags, " --{flag} {value}").unwrap();
+        }
+    }
     for (enabled, flag) in [
+        (prompt.transient, " --transient"),
         (prompt.single_line, " --single-line"),
         (prompt.no_conda_base, " --no-conda-base"),
         (prompt.no_time, " --no-time"),
@@ -39,7 +56,7 @@ pub fn init(prompt: &Prompt) -> io::Result<String> {
             flags.push_str(flag);
         }
     }
-    let mut script = format!(
+    let script = format!(
         r#"export CONDA_CHANGEPS1=false
 export VIRTUAL_ENV_DISABLE_PROMPT=1
 setopt prompt_subst prompt_percent
@@ -80,10 +97,11 @@ _agnost_precmd() {{
     (( elapsed_ms >= 0 )) && duration=(--duration-ms $elapsed_ms)
   fi
   local jobs=${{(%):-%j}}
-  typeset -g _AGNOST_LAST_EXIT=$exit_code
-  typeset -g _AGNOST_PROMPT=''
-  _AGNOST_PROMPT="$(command {executable} render --shell zsh {flags} \
-    --exit-code "$exit_code" --jobs "$jobs" --cols "$(( COLUMNS > 0 ? COLUMNS : 80 ))" "${{duration[@]}}")" || _AGNOST_PROMPT='> '
+  local frame
+  frame="$(command {executable} render --shell zsh --zsh-frame{flags} \
+    --exit-code "$exit_code" --jobs "$jobs" --cols "$(( COLUMNS > 0 ? COLUMNS : 80 ))" "${{duration[@]}}")" || frame=$'\n> '
+  typeset -g _AGNOST_TRANSIENT="${{frame%%$'\n'*}}"
+  typeset -g _AGNOST_PROMPT="${{frame#*$'\n'}}"
   PROMPT='${{_AGNOST_PROMPT}}'
   RPROMPT=''
 }}
@@ -97,32 +115,18 @@ if (( $+functions[_agnost_line_finish] )); then
   zle -D _agnost_line_finish
   unfunction _agnost_line_finish
 fi
-"#,
-        clt = crate::CLT_GIT,
-        xcode = crate::XCODE_GIT
-    );
-    if prompt.transient {
-        let opts = prompt.options(ShellTarget::Zsh);
-        script.push_str(&format!(
-            r#"typeset -g _AGNOST_TRANSIENT_OK={ok}
-typeset -g _AGNOST_TRANSIENT_ERR={err}
 if [[ -o interactive && -o zle ]] && zmodload zsh/zle; then
   autoload -Uz add-zle-hook-widget
   _agnost_line_finish() {{
-    [[ $CONTEXT == start ]] || return 0
-    if (( _AGNOST_LAST_EXIT == 0 )); then
-      PROMPT=$_AGNOST_TRANSIENT_OK
-    else
-      PROMPT=$_AGNOST_TRANSIENT_ERR
-    fi
+    [[ $CONTEXT == start && -n ${{_AGNOST_TRANSIENT:-}} ]] || return 0
+    PROMPT=$_AGNOST_TRANSIENT
     zle .reset-prompt
   }}
   add-zle-hook-widget line-finish _agnost_line_finish
 fi
 "#,
-            ok = quote(&render_transient(true, &opts)),
-            err = quote(&render_transient(false, &opts))
-        ));
-    }
+        clt = crate::CLT_GIT,
+        xcode = crate::XCODE_GIT
+    );
     Ok(script)
 }

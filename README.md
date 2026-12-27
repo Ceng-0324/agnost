@@ -22,7 +22,7 @@ Python environments. Disable competing prompt themes first.
 
 ```zsh
 export DEFAULT_USER="$USER"  # optional: hide local user@host except for root
-eval "$(agnost init zsh --theme polish-dark --separator auto --transient)"
+eval "$(agnost init zsh)"
 ```
 
 Start a new Zsh or source the line in the current session. To try it without
@@ -30,11 +30,64 @@ installing, run `cargo build --release` and use `./target/release/agnost` instea
 of `agnost` from the checkout. The generated hooks remember the absolute path;
 regenerate them after moving the binary.
 
-`--transient` folds submitted lines to `❯ command` with the original prompt's
-success/error color. ZLE uses two precomputed prefixes, **no subprocess on
-submission**, and leaves `accept-line` and signal handlers alone. The next
-`precmd` runs one `agnost render` for the full prompt. Omit `--transient` to
-keep full prompts in scrollback. Re-running init replaces agnost's hooks.
+`agnost init zsh --transient` or `transient = true` folds submitted lines to
+`❯ command` with the original prompt's success/error color. Each `precmd` runs
+one `agnost render` for the full prompt and optional history prefix. ZLE starts
+**no subprocess on submission** and leaves `accept-line` and signal handlers
+alone. Re-running init replaces agnost's hooks.
+
+## Optional config file
+
+No file is required. To get started without overwriting an existing config:
+
+```sh
+dir="${XDG_CONFIG_HOME:-$HOME/.config}/agnost"
+mkdir -p "$dir"
+test -e "$dir/config.toml" || agnost config default > "$dir/config.toml"
+agnost config check
+```
+
+`render`, `init zsh`, `preview`, `doctor` and `config check` look for
+`--config PATH`, then nonempty `$AGNOST_CONFIG`, then
+`${XDG_CONFIG_HOME:-$HOME/.config}/agnost/config.toml`. Only a missing
+implicit file is ignored. `config check` prints the active source and
+settings; `config default` ignores the current configuration entirely.
+
+Explicit flags take precedence over `AGNOST_THEME` and `AGNOST_ASCII=1`,
+then the file, then built-ins. Zsh forwards only explicit overrides; a relative
+`--config` path is anchored at init time. **Edit the file and press Enter** to
+reload, including history folding and colors. If validation fails, the hook
+prints the diagnostic and uses `> ` until the file is fixed.
+
+```toml
+theme = "nord"
+segments = ["status", "env", "git", "dir"]
+show_time = false
+
+[dir]
+max_depth = 4
+truncate_to = 3
+compact_to = 1
+
+[palette]
+dir_bg = "#005f87"  # automatic nearest xterm-256 fallback
+```
+
+- `segments` sets left-to-right order. First occurrence wins; `[]` hides all
+  left blocks. Omitted segments are not collected, so removing `"git"` skips
+  its worker and commands entirely. The `"toolchain"` slot and `[toolchains]`
+  settings (`enabled`, `detect` for `rust`/`node`/`go`, `timeout_ms`) are
+  reserved; this stage does not run version probes.
+- Directory counts are positive integers. `~` or `/` counts as one component.
+  Deep paths keep the last `truncate_to` components after `…/`; responsive
+  folding keeps `compact_to` when it reduces the displayed component count.
+- Any [palette field](src/theme.rs) accepts `"#RRGGBB"` on top of the selected
+  theme. The gallery applies overrides to each example theme.
+- The supported TOML subset is a UTF-8 regular file up to 256 KiB: bare keys,
+  single- or double-quoted names/colors without escapes, booleans, unsigned
+  decimal integers, and string arrays (multiline and trailing commas allowed).
+  `#` starts comments outside quotes. Unknown keys, duplicate keys/tables and
+  malformed values are errors with `path:line` diagnostics.
 
 ## Customize
 
@@ -42,6 +95,7 @@ keep full prompts in scrollback. Re-running init replaces agnost's hooks.
 
 | Option | Values and defaults |
 | --- | --- |
+| `--config` | Explicit path to a config file. |
 | `--theme` | `polish-dark` (default), `nord`, `catppuccin`, `solarized`. A valid `AGNOST_THEME` supplies the default. |
 | `--separator` | `auto` chooses `sharp` (``), or `ascii` (`>`) for `TERM=linux`, `TERM=dumb` or `AGNOST_ASCII=1`. Choose `round` for `…`. |
 | `--color-mode` | `auto` uses `truecolor` for `COLORTERM` containing `truecolor` or `24bit`, otherwise `ansi256`. Both can be forced. |

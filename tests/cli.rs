@@ -404,3 +404,237 @@ fn end_to_end_latency() {
     measure("dirty", &f.repo, &selected, true);
     measure("dirty (PATH git)", &f.repo, "", true);
 }
+
+fn failure(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+#[test]
+fn config_discovery_template_round_trip_and_errors() {
+    let f = Fixture::new();
+    let home = f.root.join(".config/agnost/config.toml");
+    let xdg = f.root.join("xdg");
+    let alt = xdg.join("agnost/config.toml");
+    let explicit = f.root.join("custom.toml");
+    let mut check = isolated(BIN, &f.root);
+    check
+        .args(["config", "check"])
+        .env("AGNOST_CONFIG", "")
+        .env("XDG_CONFIG_HOME", "");
+    assert!(output(&mut check).contains("Config: (none — using defaults)"));
+    let template = output(
+        isolated(BIN, &f.root)
+            .env("AGNOST_CONFIG", &explicit)
+            .env("AGNOST_THEME", "nord")
+            .args(["config", "default"]),
+    );
+    assert!(template.contains("theme = \"polish-dark\""));
+    fs::create_dir_all(home.parent().unwrap()).unwrap();
+    fs::write(&home, &template).unwrap();
+    assert_eq!(
+        output(&mut check),
+        format!("Config: {}\n{template}", home.display())
+    );
+    check.env("XDG_CONFIG_HOME", &xdg);
+    assert!(output(&mut check).contains("(none — using defaults)"));
+    fs::create_dir_all(alt.parent().unwrap()).unwrap();
+    fs::write(&alt, "theme='nord'").unwrap();
+    assert!(output(&mut check).contains(&alt.display().to_string()));
+    check.env("AGNOST_CONFIG", &explicit);
+    assert!(failure(&mut check).contains("custom.toml"));
+    fs::write(&explicit, "theme='solarized'").unwrap();
+    assert!(output(&mut check).contains("theme = \"solarized\""));
+    check.arg("--config").arg(&alt);
+    assert!(output(&mut check).contains("theme = \"nord\""));
+    check
+        .env("AGNOST_THEME", "catppuccin")
+        .env("AGNOST_ASCII", "true");
+    let resolved = output(&mut check);
+    assert!(
+        resolved.contains("theme = \"catppuccin\"") && resolved.contains("separator = \"ascii\"")
+    );
+    fs::write(&home, "# broken default\nfoo=42").unwrap();
+    assert!(failure(isolated(BIN, &f.root).arg("render")).contains("config.toml:2:"));
+    for args in [
+        &["render"][..],
+        &["init", "zsh"],
+        &["preview"],
+        &["doctor"],
+        &["config", "check"],
+    ] {
+        let mut c = isolated(BIN, &f.root);
+        c.args(args).arg("--config").arg(&home);
+        let err = failure(&mut c);
+        assert!(
+            err.contains(&format!("Config: {}:2:", home.display())) && err.contains("unknown"),
+            "{err}"
+        );
+    }
+    assert!(
+        failure(isolated(BIN, &f.root).args(["render", "--config", "missing.toml"]))
+            .contains("missing.toml")
+    );
+}
+
+#[test]
+fn config_file_must_be_regular_utf8_and_at_most_256_kib() {
+    let f = Fixture::new();
+    let file = f.root.join("settings");
+    let mut check = isolated(BIN, &f.root);
+    check.args(["config", "check", "--config"]).arg(&file);
+    fs::write(&file, vec![b'#'; 256 * 1024]).unwrap();
+    output(&mut check);
+    fs::write(&file, vec![b'#'; 256 * 1024 + 1]).unwrap();
+    assert!(failure(&mut check).contains("256 KiB"));
+    fs::write(&file, b"# valid\n\xff").unwrap();
+    assert!(failure(&mut check).contains("settings:2: invalid UTF-8"));
+    let fifo = f.root.join("fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for path in [&fifo, &f.root] {
+        let mut check = isolated(BIN, &f.root);
+        check.args(["config", "check", "--config"]).arg(path);
+        // Never let a regression to blocking open hang the suite.
+        let mut child = check.stderr(std::process::Stdio::piped()).spawn().unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed().as_secs() >= 5 {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("blocked on {}", path.display());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("regular file"),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn segment_order_omission_empty_and_doctor_use_the_same_file() {
+    let f = Fixture::new();
+    let file = f.root.join("settings");
+    let calls = f.root.join("calls");
+    let git = f.script("echo ran >> ../calls; echo '? dirty'");
+    let mut render = isolated(BIN, &f.repo);
+    render
+        .env("AGNOST_GIT_BIN", &git)
+        .env("HOME", &f.root)
+        .args(["render", "--config"])
+        .arg(&file);
+    fs::write(&file, "segments=['git', 'dir', 'git']\ngit_timeout_ms=2000").unwrap();
+    let out = output(&mut render);
+    assert!(out.find("main ±").unwrap() < out.find("~/repo").unwrap());
+    fs::write(
+        &file,
+        "segments=['dir', 'toolchain']\n[toolchains]\nenabled=true",
+    )
+    .unwrap();
+    let out = output(&mut render);
+    assert!(!out.contains("main") && out.contains("~/repo"));
+    fs::write(&file, "segments=[]\nlayout='single-line'").unwrap();
+    assert_eq!(output(&mut render), "%{\x1b[38;5;78m%}❯%{\x1b[0m%} ");
+    let report = output(
+        isolated(BIN, &f.repo)
+            .env("AGNOST_GIT_BIN", git)
+            .args(["doctor", "--config"])
+            .arg(&file),
+    );
+    assert!(
+        report.contains(&format!("Config: {}", file.display()))
+            && report.contains("Git in use: (disabled)")
+    );
+    assert_eq!(fs::read_to_string(calls).unwrap(), "ran\n");
+}
+
+#[test]
+fn cli_overrides_env_over_file_and_palette_follows_selected_theme() {
+    let f = Fixture::new();
+    let file = f.root.join("settings");
+    fs::write(&file, "theme='solarized'\nseparator='round'\ncolor_mode='truecolor'\nshow_time=false\nthreshold_ms=5\nsegments=['dir','env']\n[palette]\ndir_bg='#005F87'").unwrap();
+    let mut c = isolated(BIN, &f.root);
+    c.env("CONDA_DEFAULT_ENV", "base")
+        .env("AGNOST_CONFIG", &file)
+        .args(["render", "--shell", "raw", "--duration-ms", "1000"]);
+    let out = output(&mut c);
+    assert!(
+        out.starts_with("\x1b[38;2;88;110;117m╭─")
+            && out.contains("")
+            && out.contains("1.0s")
+            && !out.contains('│')
+    );
+    assert!(out.contains("\x1b[48;2;0;95;135m") && out.contains("base"));
+    c.env("AGNOST_THEME", "nord").env("AGNOST_ASCII", "1");
+    assert!(output(&mut c).starts_with("\x1b[38;2;76;86;106m+-"));
+    let out = output(c.args([
+        "--theme",
+        "polish-dark",
+        "--separator",
+        "sharp",
+        "--color-mode",
+        "ansi256",
+        "--threshold-ms",
+        "2000",
+        "--no-conda-base",
+    ]));
+    assert!(out.starts_with("\x1b[38;5;240m╭─") && out.contains("\x1b[48;5;24m"));
+    assert!(!out.contains("base") && !out.contains("1.0s"));
+    let preview = output(
+        isolated(BIN, &f.root)
+            .args(["preview", "--config"])
+            .arg(file),
+    );
+    assert!(
+        preview.contains("Separators · solarized")
+            && preview.contains("\x1b[48;2;0;95;135m")
+            && !preview.contains("main")
+    );
+}
+
+#[test]
+fn zsh_reloads_file_and_history_style_and_quotes_explicit_paths_across_cd() {
+    let f = Fixture::new();
+    let dir = f.root.join(".config/agnost");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("config.toml"), "theme='nord'\nsegments=['dir']").unwrap();
+    let name = "file's $(touch BAD) config.toml";
+    fs::write(f.root.join(name), "theme='catppuccin'\nsegments=['dir']").unwrap();
+    let out = output(zsh(&f.root).env("CFG", name).args(["-c", r##"
+        eval "$("$AGNOST" init zsh)"
+        _agnost_precmd
+        [[ -z $_AGNOST_TRANSIENT ]] || exit 1
+        print -rP -- "$PROMPT"
+        print -rl -- 'theme="solarized"' 'separator="ascii"' 'transient=true' 'segments=["dir"]' '[palette]' 'prompt_ok_fg="#005f87"' > .config/agnost/config.toml
+        _agnost_precmd
+        [[ $_AGNOST_TRANSIENT == *'38;5;24m'* ]] || exit 2
+        print -rP -- "$PROMPT"
+        eval "$("$AGNOST" init zsh --config "$CFG" --separator sharp)"
+        cd repo
+        _agnost_precmd
+        [[ -z $_AGNOST_TRANSIENT ]] || exit 3
+        print -rP -- "$PROMPT"
+        print -rl -- 'theme="nord"' 'separator="ascii"' 'segments=["dir"]' > "../$CFG"
+        _agnost_precmd
+        print -rP -- "$PROMPT"
+    "##]));
+    assert!(!f.root.join("BAD").exists() && !f.repo.join("BAD").exists());
+    let frames: Vec<_> = out.lines().step_by(2).collect();
+    assert_eq!(frames.len(), 4, "{out}");
+    for (frame, prefix) in frames.iter().zip(["60m╭─", "66m+-", "60m╭─", "60m╭─"]) {
+        assert!(
+            frame.starts_with(&format!("\x1b[38;5;{prefix}")) && frame.contains('~'),
+            "{frame}"
+        );
+    }
+    assert!(frames[2].contains("48;5;111m") && frames[3].contains("48;5;67m"));
+}

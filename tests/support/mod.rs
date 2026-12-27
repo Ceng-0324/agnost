@@ -20,6 +20,8 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir(&root).unwrap();
+        // Match current_dir() even when TMPDIR goes through /var -> /private/var.
+        let root = root.canonicalize().unwrap();
         let repo = root.join("repo");
         let fixture = Self { root, repo };
         git(

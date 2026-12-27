@@ -44,6 +44,10 @@ pub enum ResolvedSeparator {
 }
 
 impl SeparatorStyle {
+    pub(crate) fn ascii_requested(value: &str) -> bool {
+        value == "1" || value.eq_ignore_ascii_case("true")
+    }
+
     pub fn resolve(self) -> ResolvedSeparator {
         self.resolve_with(
             env::var("TERM").as_deref().unwrap_or_default(),
@@ -53,11 +57,7 @@ impl SeparatorStyle {
 
     pub fn resolve_with(self, term: &str, ascii: &str) -> ResolvedSeparator {
         match self {
-            Self::Auto
-                if matches!(term, "linux" | "dumb")
-                    || ascii == "1"
-                    || ascii.eq_ignore_ascii_case("true") =>
-            {
+            Self::Auto if matches!(term, "linux" | "dumb") || Self::ascii_requested(ascii) => {
                 ResolvedSeparator::Ascii
             }
             Self::Sharp | Self::Auto => ResolvedSeparator::Sharp,

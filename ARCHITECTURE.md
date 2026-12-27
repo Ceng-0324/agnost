@@ -106,3 +106,81 @@ access, process creation, scheduling or reaping.
 - `agnost init zsh [--theme <name>] [--separator <style>] [--transient] [--single-line]`: emits Zsh hook code.
 - `agnost preview [--separator <style>]`: renders a live visual gallery of all 4 palettes and states in raw terminal mode.
 - `agnost doctor`: checks terminal environment (`TERM`, `COLORTERM`, UTF-8 locale, font glyph test strip, `DEFAULT_USER`, `CONDA_CHANGEPS1`) and measures live `render` execution time in milliseconds.
+
+---
+
+## Phase 2 Architecture Extensions
+
+### 5. Optional Configuration File (`~/.config/agnost/config.toml`)
+
+`agnost` remains zero-config out of the box, while optionally loading a lightweight TOML configuration file without adding heavy `serde`/`toml` crate trees.
+
+- **Discovery Precedence**:
+  1. Explicit CLI `--config <path>`
+  2. `$AGNOST_CONFIG` (if non-empty)
+  3. `$XDG_CONFIG_HOME/agnost/config.toml` (if `$XDG_CONFIG_HOME` is non-empty)
+  4. `$HOME/.config/agnost/config.toml`
+  *(Missing default config file is silently ignored; an explicitly passed `--config` or `$AGNOST_CONFIG` that does not exist or fails syntax validation is reported cleanly.)*
+- **Setting Precedence**:
+  `Explicit CLI flags > Environment variables (AGNOST_THEME, AGNOST_ASCII) > config.toml > Built-in defaults`.
+- **Supported Schema**:
+  ```toml
+  theme = "polish-dark"          # polish-dark | nord | catppuccin | solarized
+  separator = "auto"             # auto | sharp | round | ascii
+  color_mode = "auto"            # auto | truecolor | ansi256
+  layout = "two-line"            # two-line | single-line
+  transient = false
+  show_conda_base = true
+  show_time = true
+  threshold_ms = 2000
+  git_timeout_ms = 150
+
+  # Ordered active segments (replaces upstream AGNOSTER_PROMPT_SEGMENTS; omit any to disable)
+  segments = ["status", "env", "toolchain", "context", "dir", "git"]
+
+  [dir]
+  max_depth = 4                  # Truncate primary display when components > max_depth
+  truncate_to = 3                # Keep last N components in primary truncated form
+  compact_to = 1                 # Keep last N components in narrow responsive fold
+
+  [toolchains]
+  enabled = false                # Opt-in pure-text project toolchain version block
+  detect = ["rust", "node", "go"]
+  timeout_ms = 100
+
+  [palette]
+  # Override any color slot on top of the selected base theme using "#RRGGBB"
+  # (auto-mapped to nearest xterm-256 index)
+  # dir_bg = "#005f87"
+  # toolchain_bg = "#3b4252"
+  # toolchain_fg = "#eceff4"
+  ```
+- **CLI Subcommand**:
+  - `agnost config default`: prints a commented default `config.toml` template.
+  - `agnost config check`: validates and displays the active resolved configuration.
+
+### 6. Snapshot Cache & Opt-in Project Toolchains (`src/cache.rs`, `src/collect/toolchain.rs`)
+
+- **Secure User Cache Directory**:
+  - Located under `$XDG_CACHE_HOME/agnost` or `$TMPDIR/agnost-<uid>` (created with `0700` mode, verified owned by current `euid` and not a symlink, written atomically via temp-file + `rename`).
+- **Two Collection Modes (`CollectMode::Full` vs `CollectMode::Fast`)**:
+  - **`Fast` (`agnost render --fast`) — Zero Subprocesses (`< 0.2ms` in-process)**:
+    - Reads `.git/HEAD` and operational state files directly.
+    - Looks up cached Git status for `(canonical_git_dir)`: if present and cached `head` matches current `.git/HEAD`, immediately renders with cached `(dirty, staged, ahead, behind, tag)` to prevent green-to-gold color flicker on prompt draw!
+    - Looks up cached toolchain version for `(binary_path, mtime_sec, size)` without spawning `rustc`/`node`/`go`.
+  - **`Full` (`agnost render`)**:
+    - Executes bounded-timeout `git status --porcelain=v2 --branch` (and tag lookup if detached) and atomically updates the Git snapshot cache.
+    - When `toolchains.enabled` is active and project marker files exist (`Cargo.toml`/`rust-toolchain.toml`, `package.json`/`.nvmrc`/`.node-version`, `go.mod` in `cwd` or repo root), resolves active binary `(path, mtime, size)` from cache or queries version (`rs 1.99`, `node 22.11`, `go 1.24`, pure text, no emojis) within `toolchains.timeout_ms` and caches the result.
+
+### 7. Zsh Two-Phase `zle -F` Async Refresh (`src/shell/zsh.rs`)
+
+- By default, `agnost init zsh` uses **Two-Phase Async Rendering** (can be forced synchronous with `--sync`):
+  1. **`_agnost_precmd` (Instant Frame, `< 2ms` end-to-end)**:
+     - Cancels and closes any in-flight async file descriptor from a prior prompt (`zle -F $_AGNOST_ASYNC_FD; exec {_AGNOST_ASYNC_FD}<&-`).
+     - Increments generation counter `_AGNOST_GEN`.
+     - Synchronously invokes `agnost render --fast ...` so the prompt and input cursor appear immediately with zero subprocess blocking, even in 500k-file monorepos.
+     - Spawns background `agnost render ...` (full mode) attached to a readable pipe FD and registers `zle -F $_AGNOST_ASYNC_FD _agnost_async_cb` (skipped automatically when outside Git and toolchains are disabled, or via exit-status / fast hint so non-repo directories incur zero background jobs!).
+  2. **`_agnost_async_cb` (Flicker-Free Diff Repaint)**:
+     - Reads full rendered prompt from FD, closes FD, unregisters `zle -F`.
+     - Verifies generation matches current prompt and line hasn't already transitioned to transient history.
+     - Compares new output against `$_AGNOST_PROMPT`: calls `zle .reset-prompt` **only when output actually differs**!

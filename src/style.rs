@@ -20,6 +20,35 @@ impl Color {
         Self::new(((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8), ansi256)
     }
 
+    /// The first 16 colors are terminal-defined. Break ties by lower index.
+    pub fn from_hex(text: &str) -> Option<Self> {
+        let hex = text.strip_prefix('#')?;
+        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let (r, g, b) = Self::hex(u32::from_str_radix(hex, 16).ok()?, 0).rgb;
+        let distance = |x, y, z| {
+            u32::from(r.abs_diff(x)).pow(2)
+                + u32::from(g.abs_diff(y)).pow(2)
+                + u32::from(b.abs_diff(z)).pow(2)
+        };
+        // Squared Euclidean distance separates by channel on the cube.
+        let levels = [0, 95, 135, 175, 215, 255];
+        let nearest = |v: u8| (0..6).min_by_key(|&i| v.abs_diff(levels[i])).unwrap();
+        let (i, j, k) = (nearest(r), nearest(g), nearest(b));
+        let mut best = distance(levels[i], levels[j], levels[k]);
+        let mut index = (16 + 36 * i + 6 * j + k) as u8;
+        for n in 0..24 {
+            let gray = 8 + 10 * n;
+            let d = distance(gray, gray, gray);
+            if d < best {
+                best = d;
+                index = 232 + n;
+            }
+        }
+        Some(Self::new((r, g, b), index))
+    }
+
     pub(crate) fn matches(self, other: Self, mode: ResolvedColorMode) -> bool {
         match mode {
             ResolvedColorMode::TrueColor => self.rgb == other.rgb,

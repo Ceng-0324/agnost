@@ -34,3 +34,5 @@ pub mod render;
 pub mod segment;
 pub mod style;
 pub mod theme;
+#[cfg(unix)]
+pub mod user_config;

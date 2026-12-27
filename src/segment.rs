@@ -1,12 +1,30 @@
-use crate::style::Color;
+use std::{fmt, str::FromStr};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use crate::style::Color;
+use clap::ValueEnum;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SegmentKind {
     Status,
     Env,
+    Toolchain,
     Context,
     Dir,
     Git,
+}
+
+impl FromStr for SegmentKind {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        <Self as ValueEnum>::from_str(name, false)
+    }
+}
+
+impl fmt::Display for SegmentKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.to_possible_value().unwrap().get_name())
+    }
 }
 
 /// In the last-resort overflow case, lower priority segments disappear first.
@@ -54,7 +72,7 @@ pub struct Segment {
 impl Segment {
     pub fn new(kind: SegmentKind, bg: Color, fg: Color, spans: Vec<Span>) -> Self {
         let priority = match kind {
-            SegmentKind::Env | SegmentKind::Context => Priority::Low,
+            SegmentKind::Env | SegmentKind::Toolchain | SegmentKind::Context => Priority::Low,
             SegmentKind::Git => Priority::Normal,
             SegmentKind::Status | SegmentKind::Dir => Priority::High,
         };

@@ -1,23 +1,22 @@
-use std::fmt::Write;
+use std::{fmt::Write, path::Path};
 
 use agnost::{
     config::{LayoutMode, RenderOptions, SeparatorStyle, ShellTarget, ThemeName},
     render::{RightPromptInfo, render},
     segment::{Segment, SegmentKind, Span},
+    user_config::UserConfig,
 };
 use clap::ValueEnum;
 
-use crate::Terminal;
-
 // Fixed plain IR: the gallery never consults the viewer's repository or clock.
-fn examples(opts: &RenderOptions<'_>, cols: usize) -> [String; 3] {
+fn examples(config: &UserConfig, opts: &RenderOptions<'_>, cols: usize) -> [String; 3] {
     let (p, g) = (opts.palette, opts.glyphs);
     let env = |name| Segment::new(SegmentKind::Env, p.env_bg, p.env_fg, vec![Span::new(name)]);
-    let dir = |path: String| {
-        let mut s = Segment::new(SegmentKind::Dir, p.dir_bg, p.dir_fg, vec![Span::new(&path)]);
-        let last = path.rsplit('/').next().unwrap();
-        s.short_spans = Some(vec![Span::new(format!("{}/{last}", g.ellipsis))]);
-        s
+    let dir = |path: &str| config.dir.segment(Path::new(path), opts);
+    let sample = |mut segments: Vec<Segment>, right: Option<&RightPromptInfo>, ok| {
+        segments.retain(|s| config.segments.contains(&s.kind));
+        segments.sort_by_key(|s| config.segments.iter().position(|k| *k == s.kind));
+        render(&segments, right, ok, cols, opts)
     };
     let clean = Segment::new(
         SegmentKind::Git,
@@ -48,56 +47,44 @@ fn examples(opts: &RenderOptions<'_>, cols: usize) -> [String; 3] {
     );
     let mut right = RightPromptInfo {
         duration: None,
-        clock: Some("22:45".into()),
+        clock: config.show_time.then(|| "22:45".into()),
     };
-    let daily = render(
-        &[env("base"), dir("~/projects/agnost".into()), clean],
+    let mut daily = vec![dir("~/projects/agnost"), clean];
+    if config.show_conda_base {
+        daily.push(env("base"));
+    }
+    let daily = sample(daily, Some(&right), true);
+    right.duration = (config.threshold_ms <= 3400).then(|| "3.4s".into());
+    let slow = sample(
+        vec![env("torch"), dir("~/projects/ml/models/training"), dirty],
         Some(&right),
         true,
-        cols,
-        opts,
     );
-    right.duration = Some("3.4s".into());
-    let slow = render(
-        &[
-            env("torch"),
-            dir(format!("{}/ml/models/training", g.ellipsis)),
-            dirty,
-        ],
-        Some(&right),
-        true,
-        cols,
-        opts,
-    );
-    let ssh = render(
-        &[error, remote, dir("/srv/app".into())],
-        None,
-        false,
-        cols,
-        opts,
-    );
+    let ssh = sample(vec![error, remote, dir("/srv/app")], None, false);
     [daily, slow, ssh]
 }
 
-pub fn gallery(terminal: Terminal, cols: usize) -> String {
+pub fn gallery(config: &UserConfig, cols: usize) -> String {
     let mut output = String::from("Themes · daily / dirty + slow / remote error\n");
     for &theme in ThemeName::value_variants() {
-        let opts = terminal.options(theme, ShellTarget::Raw);
+        let palette = config.palette.apply(theme);
+        let opts = config.options(&palette, ShellTarget::Raw);
         writeln!(output, "\n{theme}").unwrap();
-        for line in examples(&opts, cols) {
+        for line in examples(config, &opts, cols) {
             writeln!(output, "{line}").unwrap();
         }
     }
-    output.push_str("\nSeparators · polish-dark\n");
+    writeln!(output, "\nSeparators · {}", config.theme).unwrap();
+    let palette = config.palette.apply(config.theme);
     for (label, style) in [
         ("sharp", SeparatorStyle::Sharp),
         ("round", SeparatorStyle::Round),
         ("ascii", SeparatorStyle::Ascii),
     ] {
-        let mut opts = terminal.options(ThemeName::default(), ShellTarget::Raw);
+        let mut opts = config.options(&palette, ShellTarget::Raw);
         opts.layout = LayoutMode::SingleLine;
         opts.glyphs = style.resolve().glyphs();
-        let [daily, ..] = examples(&opts, cols.saturating_sub(7));
+        let [daily, ..] = examples(config, &opts, cols.saturating_sub(7));
         writeln!(output, "{label:7}{daily}").unwrap();
     }
     output

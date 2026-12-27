@@ -9,9 +9,11 @@ use std::{
     time::Instant,
 };
 
-use agnost::{collect::CollectInput, config::ShellTarget};
+use agnost::{
+    collect::CollectInput, config::ShellTarget, segment::SegmentKind, user_config::UserConfig,
+};
 
-use crate::{CLT_GIT, Terminal, XCODE_GIT, columns, default_theme, live};
+use crate::{CLT_GIT, XCODE_GIT, columns, live};
 
 fn executable(path: &Path) -> bool {
     path.metadata()
@@ -48,15 +50,15 @@ fn setting(key: &str) -> String {
         .replace(char::is_control, "?")
 }
 
-pub fn report() -> io::Result<String> {
-    let input = CollectInput::from_process()?;
-    let terminal = Terminal::default();
-    let opts = terminal.options(default_theme(), ShellTarget::Zsh);
+pub fn report(config: UserConfig) -> io::Result<String> {
+    let palette = config.palette.apply(config.theme);
+    let opts = config.options(&palette, ShellTarget::Zsh);
     let cols = columns(None, 80);
     let mut out = format!(
-        "agnost {}  {}\n",
+        "agnost {}  {}\nConfig: {}\n",
         env!("CARGO_PKG_VERSION"),
-        env::current_exe()?.display()
+        env::current_exe()?.display(),
+        config.source()
     );
     writeln!(
         out,
@@ -64,7 +66,7 @@ pub fn report() -> io::Result<String> {
         setting("TERM"),
         setting("COLORTERM"),
         opts.color_mode,
-        terminal.separator.resolve()
+        config.separator.resolve()
     )
     .unwrap();
     let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
@@ -91,8 +93,10 @@ pub fn report() -> io::Result<String> {
     ] {
         writeln!(out, "{key}={}", setting(key)).unwrap();
     }
+    let input = CollectInput::from_process_with(config)?;
     let path_git = resolve(Path::new("git"));
-    let selected = resolve(&input.git_program);
+    let git_enabled = input.segments.contains(&SegmentKind::Git);
+    let selected = git_enabled.then(|| resolve(&input.git_program)).flatten();
     let display = |p: Option<PathBuf>| {
         p.map_or_else(
             || "(not found)".to_string(),
@@ -104,7 +108,11 @@ pub fn report() -> io::Result<String> {
         out.push_str("Warning: /usr/bin/git is the macOS developer tools stub. Use `agnost init zsh` or set AGNOST_GIT_BIN.\n");
         writeln!(out, "Fast path: {}", display(developer_git())).unwrap();
     }
-    writeln!(out, "Git in use: {}", display(selected)).unwrap();
+    if git_enabled {
+        writeln!(out, "Git in use: {}", display(selected)).unwrap();
+    } else {
+        out.push_str("Git in use: (disabled)\n");
+    }
     let run = || black_box(live(&input, &opts, cols));
     run();
     let mut times = [0.0; 10];
