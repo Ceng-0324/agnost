@@ -33,7 +33,8 @@ src/
 │   └── git.rs       # Direct .git/HEAD & state file reader + bounded-timeout porcelain=v2 parser
 └── shell/
     ├── mod.rs
-    └── zsh.rs       # `agnost init zsh [--transient]` script generator
+    ├── async.zsh    # Embedded FD lifecycle and ZLE callback
+    └── zsh.rs       # `agnost init zsh` script generator
 ```
 
 ---
@@ -106,7 +107,7 @@ access, process creation, scheduling or reaping.
 ### 4. CLI Commands (`src/main.rs`)
 
 - `agnost render`: renders the prompt string for the current working directory and shell state.
-- `agnost init zsh [--theme <name>] [--separator <style>] [--transient] [--single-line]`: emits Zsh hook code.
+- `agnost init zsh [--sync | --fast] [--theme <name>] [--separator <style>] [--transient] [--single-line]`: emits Zsh hook code.
 - `agnost preview [--separator <style>]`: renders a live visual gallery of all 4 palettes and states in raw terminal mode.
 - `agnost doctor`: checks terminal environment (`TERM`, `COLORTERM`, UTF-8 locale, font glyph test strip, `DEFAULT_USER`, `CONDA_CHANGEPS1`) and measures live `render` execution time in milliseconds.
 
@@ -132,6 +133,7 @@ access, process creation, scheduling or reaping.
   separator = "auto"             # auto | sharp | round | ascii
   color_mode = "auto"            # auto | truecolor | ansi256
   layout = "two-line"            # two-line | single-line
+  sync = false                   # init zsh only; true waits for Full
   transient = false
   show_conda_base = true
   show_time = true
@@ -161,6 +163,10 @@ access, process creation, scheduling or reaping.
 - **CLI Subcommand**:
   - `agnost config default`: prints a commented default `config.toml` template.
   - `agnost config check`: validates and displays the active resolved configuration.
+  - For a new file with the default XDG location, create `~/.config/agnost`
+    and run `agnost config default > ~/.config/agnost/config.toml`. To opt in
+    to Rust, Node and Go, set `[toolchains]`'s `enabled = true` and retain
+    `"toolchain"` in `segments`.
 
 ### 6. Snapshot Cache & Opt-in Project Toolchains (`src/cache.rs`, `src/collect/toolchain.rs`)
 
@@ -192,15 +198,41 @@ access, process creation, scheduling or reaping.
   payload. With `--zsh-frame`, the payload still starts with the optional
   transient prefix and its newline. Full never schedules another refresh.
 
-### 7. Zsh Two-Phase `zle -F` Async Refresh (`src/shell/zsh.rs`, planned Stage 6)
+### 7. Zsh Two-Phase `zle -F` Async Refresh (`src/shell/zsh.rs`, `src/shell/async.zsh`)
 
-- By default, `agnost init zsh` uses **Two-Phase Async Rendering** (can be forced synchronous with `--sync`):
-  1. **`_agnost_precmd` (Instant Frame, `< 2ms` end-to-end)**:
-     - Cancels and closes any in-flight async file descriptor from a prior prompt (`zle -F $_AGNOST_ASYNC_FD; exec {_AGNOST_ASYNC_FD}<&-`).
-     - Increments generation counter `_AGNOST_GEN`.
-     - Synchronously invokes `agnost render --fast ...` so the prompt and input cursor appear immediately with zero subprocess blocking, even in 500k-file monorepos.
-     - Spawns background `agnost render ...` (full mode) attached to a readable pipe FD and registers `zle -F $_AGNOST_ASYNC_FD _agnost_async_cb` (skipped automatically when outside Git and toolchains are disabled, or via exit-status / fast hint so non-repo directories incur zero background jobs!).
-  2. **`_agnost_async_cb` (Flicker-Free Diff Repaint)**:
-     - Reads full rendered prompt from FD, closes FD, unregisters `zle -F`.
-     - Verifies generation matches current prompt and line hasn't already transitioned to transient history.
-     - Compares new output against `$_AGNOST_PROMPT`: calls `zle .reset-prompt` **only when output actually differs**!
+`init zsh` selects the scheduling policy at init time. Explicit `--fast`
+(snapshot only) and `--sync` (Full only) are mutually exclusive and override
+`sync` in the file. Otherwise use two phases in interactive ZLE with the
+line-finish hook and `zsh/system`, falling back to synchronous Full. Render
+settings continue to reload on each invocation.
+
+1. `_agnost_precmd` saves `$?` first, disconnects the previous reader, marks
+   the line active and increments `_AGNOST_GEN`. It consumes the preexec
+   timer once and captures jobs and columns **before** process substitution.
+   Both renders share one argument array. The foreground call adds `--fast
+   --with-refresh-hint` to `render --shell zsh --zsh-frame`. Split only the
+   hint and transient prefix lines, leaving the prompt intact. Use the fixed
+   `PROMPT='${_AGNOST_PROMPT}'` reference, never `eval` rendered text.
+2. Only hint `1` starts Full via `<(...)`. Associate the reader with this
+   generation and install `zle -F`. Registration failure closes the reader
+   and keeps the first frame. `_agnost_async_cb` checks the FD and accumulates
+   bytes using one `sysread -t 0` per wakeup, even on hangup. At EOF it
+   unregisters and closes the FD, discards stale, finished and incomplete
+   frames, and updates the history prefix. Only a changed prompt calls
+   `zle .reset-prompt`; the callback never assigns `BUFFER` or `CURSOR`.
+3. `line-finish` marks the line finished and cancels the reader before any
+   optional transient fold. Re-init also cancels without resetting the
+   generation. Cancellation does not wait for or signal the worker: bounded
+   probes can finish and populate snapshots; Zsh reaps the substitution.
+
+Real Zsh PTY tests cover slow Git, warm no-op refreshes, mid-edit cursor
+position, rapid `cd`, duration/exit preservation and FD/process cleanup.
+Release CLI measurements (P50 / P95 ms, 100 warm samples, macOS arm64,
+init-selected Git; excludes ZLE drawing) target a sub-2 ms median first frame:
+
+| Dirty worktree | Fast + hint | Full |
+| --- | ---: | ---: |
+| 1 tracked file | 1.564 / 1.657 | 5.652 / 6.142 |
+| 5,000 tracked files | 1.583 / 1.778 | 84.056 / 85.680 |
+
+See [release latency](README.md#release-latency) for methodology and reproduction.

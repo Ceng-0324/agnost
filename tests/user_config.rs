@@ -20,6 +20,7 @@ fn typed_configuration_round_trips_and_supplies_collector_inputs() {
     let text = r##"# CRLF, mixed quotes, and comments between tokens
     theme = 'nord'
     layout = "single-line"
+    sync = true
     transient = true
     show_conda_base = false
     show_time = false
@@ -43,7 +44,7 @@ fn typed_configuration_round_trips_and_supplies_collector_inputs() {
     assert_eq!(config, parse(&config.to_toml()));
     assert_eq!(config.theme, ThemeName::Nord);
     assert_eq!(config.layout, LayoutMode::SingleLine);
-    assert!(config.transient);
+    assert!(config.sync && config.transient);
     let p = config.palette.apply(config.theme);
     assert_eq!(p.dir_bg, Color::hex(0x005f87, 24));
     assert_eq!(p.toolchain_fg, Color::hex(0xeeeeee, 255));
@@ -107,6 +108,7 @@ fn parser_rejects_bad_tokens_and_reports_the_offending_line() {
         ("color_mode=ansi256", 1, "quoted"),
         ("layout='single'", 1, "layout"),
         ("show_time = 'true'", 1, "true or false"),
+        ("sync = 1", 1, "true or false"),
         ("transient true", 1, "="),
         ("threshold_ms=-1", 1, "integer"),
         ("threshold_ms=01", 1, "integer"),

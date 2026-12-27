@@ -109,6 +109,7 @@ impl<'a> Parser<'a> {
             ("", "separator") => c.separator = self.choice()?,
             ("", "color_mode") => c.color_mode = self.choice()?,
             ("", "layout") => c.layout = self.choice()?,
+            ("", "sync") => c.sync = self.boolean()?,
             ("", "transient") => c.transient = self.boolean()?,
             ("", "show_conda_base") => c.show_conda_base = self.boolean()?,
             ("", "show_time") => c.show_time = self.boolean()?,

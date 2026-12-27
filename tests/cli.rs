@@ -207,6 +207,7 @@ fn doctor_reports_capabilities_and_times_eleven_live_renders() {
         "Git in use:",
         "Cache:",
         "(secure)",
+        "Zsh init default: async",
         "Fast collect + render",
         "Full collect + render",
         "n=10",
@@ -363,6 +364,160 @@ fn zle_pty_folds_submissions_without_replacing_custom_widgets() {
     output(zsh(&f.root).arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/pty.zsh")));
 }
 
+fn async_pty(case: &str) {
+    let f = Fixture::new();
+    fs::write(f.repo.join("file"), "changed").unwrap();
+    let slow_git = f.script(
+        r#"
+        echo started >> "$HOME/git-calls"
+        if [ "$CASE" != leaks ]; then sleep 0.25; fi
+        exec git "$@"
+        "#,
+    );
+    // Interpose only on render. Log the PID before exec so even a zombie
+    // process substitution can be detected without ps or /proc.
+    let wrapper = f.root.join("trace");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+echo "$$ $*" >> "$HOME/calls"
+exec "$AGNOST" "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::metadata(&slow_git).unwrap().permissions()).unwrap();
+    let init = output(isolated(BIN, &f.root).args([
+        "init",
+        "zsh",
+        "--no-time",
+        "--threshold-ms",
+        "50",
+        "--git-timeout-ms",
+        "3000",
+    ]));
+    fs::write(
+        f.root.join("init.zsh"),
+        init.replace(
+            &format!("'{}'", BIN.replace('\'', "'\\''")),
+            "\"$HOME/trace\"",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        f.root.join(".zshrc"),
+        r#"
+        COLUMNS=160
+        bindkey -e
+        source "$HOME/init.zsh"
+        # Observe ZLE completions, including those which intentionally don't redraw.
+        functions[_real_cb]=$functions[_agnost_async_cb]
+        _agnost_async_cb() {
+          _real_cb "$@"
+          [[ -n $_AGNOST_ASYNC_FD ]] || print -r -- "$_AGNOST_GEN" >> "$HOME/done"
+        }
+        _audit() {
+          local -a fds=( /dev/fd/*(N) )
+          print -r -- "$#fds:$_AGNOST_LINE_FINISHED:$_AGNOST_ASYNC_FD" >> "$HOME/audit"
+        }
+        add-zsh-hook preexec _audit
+        "#,
+    )
+    .unwrap();
+    output(
+        zsh(&f.root)
+            .env("AGNOST_GIT_BIN", slow_git)
+            .env("CASE", case)
+            .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/pty.zsh")),
+    );
+}
+
+#[test]
+fn zle_pty_instant_frame_mid_typing_cursor_and_cached_no_repaint() {
+    async_pty("typing");
+}
+
+#[test]
+fn zle_pty_rapid_cd_cancels_stale_refresh() {
+    async_pty("race");
+}
+
+#[test]
+fn zle_pty_preserves_failing_exit_and_duration_on_repaint() {
+    async_pty("duration");
+}
+
+#[test]
+fn zle_pty_zero_extra_spawns_and_no_fd_or_process_leaks() {
+    async_pty("leaks");
+}
+
+#[test]
+fn zle_pty_sync_config_and_snapshot_only_override() {
+    async_pty("sync");
+    let f = Fixture::new();
+    assert!(
+        failure(isolated(BIN, &f.root).args(["init", "zsh", "--sync", "--fast"]))
+            .contains("--fast")
+    );
+}
+
+#[test]
+fn zsh_callback_handles_split_utf8_invalid_frames_stale_state_and_reinit() {
+    let f = Fixture::new();
+    output(zsh(&f.root).args([
+        "-c",
+        r#"
+        init=$("$AGNOST" init zsh --transient)
+        eval "$init"
+        zmodload zsh/system || exit 1
+        _agnost_precmd
+        original=$_AGNOST_PROMPT
+        prefix=$_AGNOST_TRANSIENT
+        # Force short reads even in the middle of a multibyte character.
+        sysread() { builtin sysread -i "$2" -t 0 -s 1 "$argv[-1]" }
+        attach() {
+          print -rn -- "$1" > payload
+          exec {_AGNOST_ASYNC_FD}<payload
+          _AGNOST_ASYNC_GEN=$_AGNOST_GEN
+          zle -F $_AGNOST_ASYNC_FD _agnost_async_cb
+        }
+        drain() {
+          repeat 4096; do
+            [[ -n $_AGNOST_ASYNC_FD ]] || break
+            _agnost_async_cb $_AGNOST_ASYNC_FD
+          done
+          [[ -z $_AGNOST_ASYNC_FD && -z $_AGNOST_ASYNC_BUF && -z $(zle -FL) ]] || exit 2
+        }
+        frame=$'\n第一行\n第二行'"$prefix"
+        for invalid in '' 'missing header' $'\n' $'\npartial' stale finished; do
+          case $invalid in
+            stale) attach "$frame"; (( ++_AGNOST_GEN )) ;;
+            finished) attach "$frame"; _AGNOST_LINE_FINISHED=1 ;;
+            *) attach "$invalid" ;;
+          esac
+          drain
+          [[ $_AGNOST_PROMPT == "$original" && $_AGNOST_TRANSIENT == "$prefix" ]] || exit 3
+        done
+        _AGNOST_LINE_FINISHED=0
+        attach "$frame"
+        exec {other}<payload
+        zle -F $other _agnost_async_cb
+        _agnost_async_cb $other
+        [[ -n $_AGNOST_ASYNC_FD && ! -e /dev/fd/$other ]] || exit 4
+        drain
+        [[ $_AGNOST_PROMPT == "${frame#*$'\n'}" && -z $_AGNOST_TRANSIENT ]] || exit 5
+        attach "$frame"
+        old=$_AGNOST_ASYNC_FD
+        before=$_AGNOST_GEN
+        _agnost_async_cb $old
+        [[ -n $_AGNOST_ASYNC_BUF ]] || exit 6
+        eval "$init"
+        [[ -z $_AGNOST_ASYNC_BUF && -z $_AGNOST_ASYNC_FD && ! -e /dev/fd/$old &&
+           -z $(zle -FL) && $_AGNOST_GEN == $before ]] || exit 7
+    "#,
+    ]));
+}
+
 #[test]
 #[ignore = "cargo test --release --test cli end_to_end_latency -- --ignored --nocapture"]
 fn end_to_end_latency() {
@@ -378,6 +533,7 @@ fn end_to_end_latency() {
             "render",
             "--shell",
             "zsh",
+            "--zsh-frame",
             "--cols",
             "120",
             "--duration-ms",
@@ -386,7 +542,7 @@ fn end_to_end_latency() {
         c.env("AGNOST_CACHE_DIR", f.root.join("cache"));
         for mode in ["Full", "Fast"] {
             if mode == "Fast" {
-                c.arg("--fast");
+                c.args(["--fast", "--with-refresh-hint"]);
             }
             let mut times = Vec::new();
             for i in 0..103 {
@@ -395,6 +551,12 @@ fn end_to_end_latency() {
                 let ms = start.elapsed().as_secs_f64() * 1000.0;
                 assert!(result.status.success() && result.stderr.is_empty());
                 let prompt = String::from_utf8(result.stdout).unwrap();
+                let header = match mode {
+                    "Fast" if dir == f.repo => "1\n\n",
+                    "Fast" => "0\n\n",
+                    _ => "\n",
+                };
+                assert!(prompt.starts_with(header));
                 assert!(prompt.contains("3.4s"));
                 assert_eq!(prompt.contains(" main"), dir == f.repo);
                 assert_eq!(prompt.contains("main ±"), dirty, "{prompt}");
@@ -417,6 +579,14 @@ fn end_to_end_latency() {
     fs::write(f.repo.join("file"), "changed").unwrap();
     measure("dirty", &f.repo, &selected, true);
     measure("dirty (PATH git)", &f.repo, "", true);
+    for i in 1..5000 {
+        fs::write(f.repo.join(format!("tracked-{i}")), "hello\n").unwrap();
+    }
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-m", "5000 tracked files"]);
+    assert_eq!(git(&f.repo, &["ls-files"]).lines().count(), 5000);
+    fs::write(f.repo.join("file"), "changed again").unwrap();
+    measure("dirty (5000 tracked)", &f.repo, &selected, true);
 }
 
 fn failure(cmd: &mut Command) -> String {

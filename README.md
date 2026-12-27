@@ -30,11 +30,32 @@ installing, run `cargo build --release` and use `./target/release/agnost` instea
 of `agnost` from the checkout. The generated hooks remember the absolute path;
 regenerate them after moving the binary.
 
+## Zsh refresh modes
+
+The default **two-phase prompt** makes the input line available without
+waiting for Git status or tool versions. The first frame reads HEAD and cached
+predictions. Only a visible Git segment or an uncached installed project tool
+requests a background Full render. Otherwise the hook runs just one `agnost`
+process. When the Full frame differs, ZLE redraws in place without changing
+the editing buffer or cursor. Both frames use the same exit code, job count,
+width and command duration.
+
+| `agnost init zsh` option | Behavior |
+| --- | --- |
+| No flag | Fast, then conditional Full in interactive ZLE. Without ZLE or `zsh/system`, wait for Full. |
+| `--sync` | Wait for one Full render; no background refresh. |
+| `--fast` | One snapshot-only render; never probe Git or project tools. |
+
+The two flags are mutually exclusive and override top-level `sync = true`
+(default `false`). Re-run `eval "$(agnost init zsh)"` after changing `sync`.
+Standalone `agnost render` still defaults to Full.
+
 `agnost init zsh --transient` or `transient = true` folds submitted lines to
-`❯ command` with the original prompt's success/error color. Each `precmd` runs
-one `agnost render` for the full prompt and optional history prefix. ZLE starts
-**no subprocess on submission** and leaves `accept-line` and signal handlers
-alone. Re-running init replaces agnost's hooks.
+`❯ command` with the original prompt's success/error color. Even with folding
+off, submitting the line disconnects its refresh so a late result cannot
+overwrite a newer prompt. ZLE starts **no subprocess on submission** and
+leaves `accept-line` and signal handlers alone. Re-running init replaces
+agnost's hooks.
 
 ## Optional config file
 
@@ -56,7 +77,7 @@ settings; `config default` ignores the current configuration entirely.
 Explicit flags take precedence over `AGNOST_THEME` and `AGNOST_ASCII=1`,
 then the file, then built-ins. Zsh forwards only explicit overrides; a relative
 `--config` path is anchored at init time. **Edit the file and press Enter** to
-reload, including history folding and colors. If validation fails, the hook
+reload render settings, including history folding and colors. If validation fails, the hook
 prints the diagnostic and uses `> ` until the file is fixed.
 
 ```toml
@@ -102,7 +123,7 @@ dir_bg = "#005f87"  # automatic nearest xterm-256 fallback
 | `--no-conda-base` | Hide Conda `base`. By default the prompt includes Conda and Python venv names. |
 | `--no-time` | Hide the clock but keep slow-command durations. |
 | `--threshold-ms` | Show durations at or above this value (default `2000`). |
-| `--fast` | Read metadata and cached predictions only. No Git or tool subprocesses; no automatic refresh yet. |
+| `--fast` | Read metadata and cached predictions only. No Git or tool subprocesses or background refresh. |
 | `--toolchains` / `--no-toolchains` | Enable or disable project versions; also available in `preview` with fixed examples. |
 | `--git-timeout-ms` | Shared Git subprocess budget (default `150`); `0` skips subprocesses, not HEAD discovery. |
 
@@ -124,7 +145,7 @@ agnost doctor
   **Evaluate only `init zsh`, never `render` output.** With `PROMPT_SUBST`,
   the generated hook uses the fixed `PROMPT='${_AGNOST_PROMPT}'` reference,
   so paths, environment names and Git refs are data, not shell code.
-- `doctor` reports the binary, terminal settings, UTF-8 locale hint, glyph
+- `doctor` reports the binary, configured Zsh init default, terminal settings, UTF-8 locale hint, glyph
   strip, integration variables, Git paths and cache location/security. It times
   **in-process** `collect + render` for Full then Fast in the current directory
   (one warmup and ten runs each).
@@ -156,6 +177,10 @@ before the prompt when Git is visible or an installed project tool needs a
 version probe. Otherwise it writes `0` and a newline. Run Full with the same
 shell state on `1`. Full itself always reports `0`.
 
+To opt in, set `enabled = true` in the template's `[toolchains]` table
+and keep `"toolchain"` in `segments`, or use `agnost init zsh --toolchains`
+with the default segments.
+
 ```toml
 [toolchains]
 enabled = true
@@ -181,29 +206,30 @@ apply immediately on hits.
 
 ## Release latency
 
-Measured on macOS 26.6 arm64, Rust 1.99.1, with a disposable one-file repo.
-Each CLI sample launches `agnost render --shell zsh --cols 120 --duration-ms 3400`
-(with `--fast` for Fast) and captures output through process exit. This includes
+Measured on macOS 26.6 arm64, Rust 1.99.1, with disposable Git fixtures.
+Each CLI sample launches `agnost render --shell zsh --zsh-frame --cols 120 --duration-ms 3400`
+(with `--fast --with-refresh-hint` for Fast) and captures output through process exit. This includes
 startup and argument parsing, not Zsh startup or repaint. Toolchains are off.
 Full runs first to populate snapshots. Three warmups, then 100 samples per
 row; times below are P50 / P95 in milliseconds.
 
 | CLI working directory / Git | Fast | Full |
 | --- | ---: | ---: |
-| Outside Git | 1.526 / 1.669 | 1.555 / 2.163 |
-| Clean / init-selected Command Line Tools | 1.613 / 1.732 | 6.068 / 6.655 |
-| Dirty / init-selected Command Line Tools | 1.603 / 1.742 | 5.983 / 6.615 |
-| Dirty / PATH `/usr/bin/git` | 1.580 / 1.682 | 11.691 / 12.494 |
+| Outside Git | 1.490 / 1.587 | 1.518 / 2.015 |
+| Clean, 1 file / init-selected Command Line Tools | 1.570 / 1.663 | 5.532 / 6.005 |
+| Dirty, 1 file / init-selected Command Line Tools | 1.564 / 1.657 | 5.652 / 6.142 |
+| Dirty, 1 file / PATH `/usr/bin/git` | 1.569 / 1.662 | 11.704 / 12.748 |
+| Dirty, 5,000 tracked files / init-selected Command Line Tools | 1.583 / 1.778 | 84.056 / 85.680 |
 
 In-process (`CollectInput::from_process` + collect + render, PATH Git),
-the same dirty fixture measured **0.123 / 0.130 ms Fast** versus
-**9.803 / 10.768 ms Full**. These are local measurements, not upper bounds
+the one-file dirty fixture measured **0.115 / 0.124 ms Fast** versus
+**9.673 / 10.189 ms Full**. These are local measurements, not upper bounds
 for large repositories or slow filesystems.
 
 ## Verify and reproduce
 
 Tests need Git and Zsh (tested with 5.9, including `zsh/zpty`, `zsh/zselect`,
-`zsh/datetime` and ZLE). They use disposable repositories and a private
+`zsh/datetime`, `zsh/system` and ZLE). They use disposable repositories and a private
 `.zshrc`, not your shell configuration. No remote service is needed.
 
 ```sh

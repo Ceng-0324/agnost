@@ -11,7 +11,7 @@ fn name(value: impl ValueEnum) -> String {
     value.to_possible_value().unwrap().get_name().to_owned()
 }
 
-pub fn init(prompt: &Prompt, config: Option<&Path>) -> io::Result<String> {
+pub fn init(prompt: &Prompt, config: Option<&Path>, sync: bool) -> io::Result<String> {
     let exe = env::current_exe()?;
     let executable = quote(exe.to_str().ok_or_else(|| {
         io::Error::new(
@@ -19,7 +19,8 @@ pub fn init(prompt: &Prompt, config: Option<&Path>) -> io::Result<String> {
             "agnost's path must be UTF-8 for Zsh integration",
         )
     })?);
-    // Do not freeze environment or file settings into the generated hook.
+    // Only the scheduling policy is decided at init. Render settings stay live.
+    let async_enabled = u8::from(!sync && !prompt.fast);
     let mut flags = String::new();
     if let Some(path) = config {
         // Keep relative CLI paths stable across cd, without resolving symlinks.
@@ -86,6 +87,8 @@ else
   export AGNOST_GIT_BIN
 fi
 
+{async_hooks}
+typeset -gi _AGNOST_ASYNC_ENABLED=0
 typeset -g _AGNOST_CMD_START=''
 _agnost_preexec() {{
   _AGNOST_CMD_START=${{EPOCHREALTIME:-}}
@@ -93,20 +96,38 @@ _agnost_preexec() {{
 _agnost_precmd() {{
   local exit_code=$?
   emulate -L zsh
-  local -a duration
+  _agnost_async_cancel
+  _AGNOST_LINE_FINISHED=0
+  (( ++_AGNOST_GEN ))
+  local -a duration args first
   if [[ -n $_AGNOST_CMD_START ]]; then
     integer elapsed_ms=$(( (EPOCHREALTIME - _AGNOST_CMD_START) * 1000 ))
     _AGNOST_CMD_START=''
     (( elapsed_ms >= 0 )) && duration=(--duration-ms $elapsed_ms)
   fi
-  local jobs=${{(%):-%j}}
-  local frame
-  frame="$(command {executable} render --shell zsh --zsh-frame{flags} \
-    --exit-code "$exit_code" --jobs "$jobs" --cols "$(( COLUMNS > 0 ? COLUMNS : 80 ))" "${{duration[@]}}")" || frame=$'\n> '
+  local jobs=${{(%):-%j}} cols=$(( COLUMNS > 0 ? COLUMNS : 80 ))
+  args=(render --shell zsh --zsh-frame{flags} \
+    --exit-code "$exit_code" --jobs "$jobs" --cols "$cols" "${{duration[@]}}")
+  if (( _AGNOST_ASYNC_ENABLED )) && [[ -o interactive && -o zle ]]; then
+    first=(--fast --with-refresh-hint)
+  fi
+  local frame hint=0 fd
+  if ! frame="$(command {executable} "${{args[@]}}" "${{first[@]}}")"; then
+    frame=$'\n> '
+  elif (( $#first )); then
+    hint=${{frame%%$'\n'*}}
+    frame=${{frame#*$'\n'}}
+  fi
   typeset -g _AGNOST_TRANSIENT="${{frame%%$'\n'*}}"
   typeset -g _AGNOST_PROMPT="${{frame#*$'\n'}}"
   PROMPT='${{_AGNOST_PROMPT}}'
   RPROMPT=''
+  if [[ $hint == 1 && -o interactive && -o zle ]]; then
+    exec {{fd}}< <(command {executable} "${{args[@]}}" 2>/dev/null) || return 0
+    _AGNOST_ASYNC_FD=$fd
+    _AGNOST_ASYNC_GEN=$_AGNOST_GEN
+    zle -F "$fd" _agnost_async_cb 2>/dev/null || _agnost_async_cancel
+  fi
 }}
 add-zsh-hook -D preexec _agnost_preexec
 add-zsh-hook -D precmd _agnost_precmd
@@ -121,13 +142,19 @@ fi
 if [[ -o interactive && -o zle ]] && zmodload zsh/zle; then
   autoload -Uz add-zle-hook-widget
   _agnost_line_finish() {{
-    [[ $CONTEXT == start && -n ${{_AGNOST_TRANSIENT:-}} ]] || return 0
+    [[ $CONTEXT == start ]] || return 0
+    _AGNOST_LINE_FINISHED=1
+    _agnost_async_cancel
+    [[ -n ${{_AGNOST_TRANSIENT:-}} ]] || return 0
     PROMPT=$_AGNOST_TRANSIENT
     zle .reset-prompt
   }}
-  add-zle-hook-widget line-finish _agnost_line_finish
+  if add-zle-hook-widget line-finish _agnost_line_finish && (( {async_enabled} )) && zmodload zsh/system 2>/dev/null; then
+    _AGNOST_ASYNC_ENABLED=1
+  fi
 fi
 "#,
+        async_hooks = include_str!("async.zsh"),
         clt = crate::CLT_GIT,
         xcode = crate::XCODE_GIT
     );

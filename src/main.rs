@@ -64,7 +64,13 @@ enum ConfigAction {
 #[derive(Subcommand)]
 enum Shell {
     /// Install hooks with eval "$(agnost init zsh)" in .zshrc.
-    Zsh(Prompt),
+    Zsh {
+        #[command(flatten)]
+        prompt: Prompt,
+        /// Wait for one Full render instead of refreshing asynchronously in ZLE.
+        #[arg(long, conflicts_with = "fast")]
+        sync: bool,
+    },
 }
 
 #[derive(Args)]
@@ -237,8 +243,8 @@ fn run(cli: Cli) -> io::Result<String> {
     match cli.command {
         Command::Render(args) => args.run(config),
         Command::Init {
-            shell: Shell::Zsh(prompt),
-        } => shell::zsh::init(&prompt, cli.config.as_deref()),
+            shell: Shell::Zsh { prompt, sync },
+        } => shell::zsh::init(&prompt, cli.config.as_deref(), sync || config.sync),
         Command::Preview { terminal, cols } => {
             terminal.apply(&mut config);
             Ok(preview::gallery(&config, columns(cols, 92)))

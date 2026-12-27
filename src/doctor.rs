@@ -73,6 +73,16 @@ pub fn report(config: UserConfig) -> io::Result<String> {
         config.separator.resolve()
     )
     .unwrap();
+    writeln!(
+        out,
+        "Zsh init default: {}",
+        if config.sync {
+            "sync (Full)"
+        } else {
+            "async (Fast + conditional Full in ZLE; --sync to disable)"
+        }
+    )
+    .unwrap();
     let locale = ["LC_ALL", "LC_CTYPE", "LANG"]
         .into_iter()
         .find_map(|k| env::var(k).ok().filter(|v| !v.is_empty()))

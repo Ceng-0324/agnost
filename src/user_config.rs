@@ -77,6 +77,7 @@ pub struct UserConfig {
     pub separator: SeparatorStyle,
     pub color_mode: ColorMode,
     pub layout: LayoutMode,
+    pub sync: bool,
     pub transient: bool,
     pub show_conda_base: bool,
     pub show_time: bool,
@@ -96,6 +97,7 @@ impl Default for UserConfig {
             separator: SeparatorStyle::default(),
             color_mode: ColorMode::default(),
             layout: LayoutMode::default(),
+            sync: false,
             transient: false,
             show_conda_base: true,
             show_time: true,
@@ -218,6 +220,7 @@ theme = "{}"
 separator = "{}"  # auto, sharp, round, ascii
 color_mode = "{}"  # auto, truecolor, ansi256
 layout = "{}"  # two-line, single-line
+sync = {}  # wait for Full instead of async refresh (read by init zsh)
 transient = {}  # fold submitted commands in Zsh
 show_conda_base = {}
 show_time = {}
@@ -248,6 +251,7 @@ timeout_ms = {}
             name(&self.separator),
             name(&self.color_mode),
             name(&self.layout),
+            self.sync,
             self.transient,
             self.show_conda_base,
             self.show_time,
