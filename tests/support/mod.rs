@@ -41,22 +41,32 @@ impl Fixture {
     }
 
     pub fn script(&self, body: &str) -> PathBuf {
-        let path = self.root.join("mock-git");
+        self.script_at("mock-git", body)
+    }
+
+    pub fn script_at(&self, name: &str, body: &str) -> PathBuf {
+        let path = self.root.join(name);
         fs::write(
             &path,
             format!("#!/bin/sh\n[ \"$1\" = --warmup ] && exit 0\n{body}\n"),
         )
         .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        // macOS can spend hundreds of milliseconds on first execution of
-        // a new script, before the interpreter even gets to write its PID.
-        assert!(
-            Command::new(&path)
-                .arg("--warmup")
-                .status()
-                .unwrap()
-                .success()
-        );
+        // macOS can spend hundreds of milliseconds on first execution of a new
+        // script; Linux multithreaded fork/exec can briefly report ETXTBSY while
+        // a sibling test thread's forked child has not yet called execve.
+        let mut attempts = 0;
+        let status = loop {
+            match Command::new(&path).arg("--warmup").status() {
+                Ok(status) => break status,
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 100 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(e) => panic!("warmup {}: {e}", path.display()),
+            }
+        };
+        assert!(status.success());
         path
     }
 }

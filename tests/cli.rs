@@ -385,16 +385,13 @@ fn async_pty(case: &str) {
     );
     // Interpose only on render. Log the PID before exec so even a zombie
     // process substitution can be detected without ps or /proc.
-    let wrapper = f.root.join("trace");
-    fs::write(
-        &wrapper,
-        r#"#!/bin/sh
+    let _wrapper = f.script_at(
+        "trace",
+        r#"
 echo "$$ $*" >> "$HOME/calls"
 exec "$AGNOST" "$@"
 "#,
-    )
-    .unwrap();
-    fs::set_permissions(&wrapper, fs::metadata(&slow_git).unwrap().permissions()).unwrap();
+    );
     let init = output(isolated(BIN, &f.root).args([
         "init",
         "zsh",
