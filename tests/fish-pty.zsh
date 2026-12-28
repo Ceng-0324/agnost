@@ -1,5 +1,5 @@
 export TERM=dumb
-source "${0:h}/pty-driver.zsh" "$FISH_BIN" -N -i -C "stty cols 100 rows 24 2>/dev/null; set -g fish_greeting; source init.fish; source init.fish; cd repo; printf 'FISH_%s\n' READY"
+source "${0:h}/pty-driver.zsh" "$FISH_BIN" -N -i -C "stty cols 160 rows 24 2>/dev/null; set -gx DEFAULT_USER \"\$USER\"; set -g fish_greeting; source init.fish; source init.fish; cd repo; printf 'FISH_%s\n' READY"
 
 screen=''
 until_visible 'FISH_READY'
